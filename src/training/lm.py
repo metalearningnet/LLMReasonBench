@@ -8,9 +8,13 @@ from transformers.trainer_pt_utils import IterableDatasetShard
 from transformers.trainer_utils import EvalLoopOutput, has_length
 
 class LMTrainer(Trainer):
-    def __init__(self, tokenizer=None, **kwargs):
+    def __init__(self, tokenizer=None, eval_cleaning: bool = True, **kwargs):
         super().__init__(**kwargs)
         self.tokenizer = tokenizer
+        # When True, training-loop evaluation applies the same answer-cleaning
+        # pipeline as the CLI evaluator (scoring.clean_for_scoring), so the
+        # training-log eval_acc is directly comparable with eval.py accuracy.
+        self.eval_cleaning = eval_cleaning
     
     def get_eval_dataloader(
         self,
@@ -147,9 +151,17 @@ class LMTrainer(Trainer):
         
         num_correct = 0
         outputs = []
+        dataset_type = dataset.__class__.__name__ if hasattr(dataset, '__class__') else 'unknown'
         
         for pred, x, y in zip(predictions, inputs, labels):
             pred_str, x_str, y_str = str(pred), str(x), str(y)
+            
+            if getattr(self, "eval_cleaning", True):
+                try:
+                    import scoring
+                    pred_str = scoring.clean_for_scoring(pred_str, dataset_type)
+                except Exception as e:
+                    logger.warning(f"Cleaning failed during training eval: {e}")
             
             if dataset.is_correct(pred_str, y_str):
                 num_correct += 1

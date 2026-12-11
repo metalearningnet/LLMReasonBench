@@ -108,6 +108,14 @@ def update_dataclass_from_config(
     if isinstance(modes, str):
         modes = [modes]
     
+    # Keys explicitly provided on the command line always win over the YAML
+    # config (previously YAML silently overrode CLI values for every field
+    # that was not in protected_fields, e.g. --parameter_efficient_mode).
+    explicit_cli_keys = set()
+    for arg in sys.argv[1:]:
+        if arg.startswith("--"):
+            explicit_cli_keys.add(arg[2:].split("=", 1)[0].replace("-", "_"))
+    
     protected_fields = {'dataset', 'model', 'batch_size', 'num_train', 'num_test'}
     
     for mode in modes:
@@ -119,8 +127,11 @@ def update_dataclass_from_config(
                         model_arg_key = f"lora_{lora_key}"
                         if hasattr(dataclass_obj, model_arg_key):
                             setattr(dataclass_obj, model_arg_key, lora_value)
-                elif hasattr(dataclass_obj, key) and ((key not in protected_fields) or (not getattr(dataclass_obj, key))):
-                    setattr(dataclass_obj, key, value)
+                elif hasattr(dataclass_obj, key):
+                    if key in explicit_cli_keys:
+                        continue
+                    if (key not in protected_fields) or (not getattr(dataclass_obj, key)):
+                        setattr(dataclass_obj, key, value)
     
     return dataclass_obj
 

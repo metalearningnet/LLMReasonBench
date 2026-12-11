@@ -6,13 +6,14 @@ OS=$(uname -s)
 readonly OUTPUT_DIR="./output"
 readonly CHECKPOINT_DIR="$OUTPUT_DIR/checkpoint"
 readonly EVAL_OUTPUT_DIR="$OUTPUT_DIR/eval"
-readonly CONFIG_FILE="conf/settings.yaml"
+CONFIG_FILE="conf/settings.yaml"
 readonly TARGETS_DIR="./targets"
 readonly VENV_DIR="./.venv"
 readonly CONF_DIR="./conf"
 readonly DATA_DIR="./data"
 readonly LOG_DIR="./wandb"
 readonly SRC_DIR="./src"
+readonly SCRIPTS_DIR="./scripts"
 
 if [[ -t 1 ]]; then
     readonly RED=$(tput setaf 1)
@@ -100,6 +101,7 @@ Commands:
   --generate              Run dataset generation
   --train                 Run model training
   --eval                  Run evaluation
+  --compare               Compare models (accuracy + Wilson CI + McNemar)
   --clean                 Remove generated outputs and caches (keeps .venv)
   --clean-all             Remove everything, including the virtual environment
   -h, --help              Show this help message
@@ -227,6 +229,9 @@ validate_required_args() {
         --eval)
             [[ ! " ${args_ref[*]} " =~ "--model" ]] && missing+=("--model")
             ;;
+        --compare)
+            [[ ! " ${args_ref[*]} " =~ "--manifest" ]] && missing+=("--manifest")
+            ;;
     esac
     
     if (( ${#missing[@]} > 0 )); then
@@ -271,6 +276,10 @@ run_command() {
         --eval)
             python_script="$SRC_DIR/eval.py"
             operation="Evaluation"
+            ;;
+        --compare)
+            python_script="$SCRIPTS_DIR/compare_eval.py"
+            operation="Model Comparison"
             ;;
         *)
             log_error "Unknown command: $command"
@@ -401,7 +410,7 @@ main() {
             clean_all
             exit 0
             ;;
-        --generate|--train|--eval)
+        --generate|--train|--eval|--compare)
             ensure_uv_installed
             ;;
         --rl)

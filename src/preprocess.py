@@ -906,3 +906,28 @@ class TrajectoryDataset(Dataset, ABC):
     
     def is_correct(self, prediction: str, ground_truth: str) -> bool:
         return prediction.strip() == ground_truth.strip()
+
+    # --- Interactive-evaluation contract (safe defaults; ALFWorld overrides) ---
+    def get_completion_action_prefixes(self) -> List[str]:
+        """Action prefixes that instantly complete the task (ALFWorld-only)."""
+        return []
+
+    def get_goal_components(self, goal: str) -> Tuple[Optional[str], Optional[str]]:
+        """Parse (object, receptacle) out of the goal (ALFWorld-only)."""
+        return None, None
+
+    def flatten_commands(self, commands: Any) -> List[str]:
+        """Flatten admissible-command containers into a string list."""
+        if commands is None:
+            return []
+        if isinstance(commands, str):
+            return [commands]
+        return [str(c) for c in commands]
+
+    def infer_success_from_obs(self, observation: str) -> bool:
+        """Heuristic success inference from the final observation (ALFWorld-only)."""
+        return False
+
+    def string_to_action(self, env: Any, action_str: str) -> Any:
+        """Convert a parsed action string into the env's native action type."""
+        return action_str

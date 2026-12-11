@@ -169,6 +169,9 @@ class RLTrainer:
         
         args_dict = self.args.to_dict()
         args_dict.pop('checkpoint_dir', None)
+        # Evaluation uses this marker to format prompts as chat conversations
+        # (matching how TRL formatted the training data).
+        args_dict['eval_prompt_format'] = 'chat'
         with open(Path(output_dir) / "training_args.json", "w") as f:
             json.dump(args_dict, f, indent=4, default=str)
         

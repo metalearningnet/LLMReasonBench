@@ -3,6 +3,8 @@ import re
 import sys
 import yaml
 import json
+import math
+import time
 import torch
 import random
 import transformers
@@ -41,6 +43,10 @@ class ModelArguments:
     save_result: Optional[bool] = field(default=True)
     load_in_8bit: Optional[bool] = field(default=False)
     load_in_4bit: Optional[bool] = field(default=False)
+    dtype: Optional[str] = field(
+        default=None,
+        metadata={"help": "Model dtype: 'auto' (bf16 on CUDA, fp32 otherwise), 'float32', 'bfloat16', 'float16'"}
+    )
     use_calculator: Optional[bool] = field(default=False)
     decoding_scheme: Optional[str] = field(default="default")
     generation_config: Optional[str] = field(
@@ -65,9 +71,41 @@ class ModelArguments:
         metadata={"help": "Use interactive environment evaluation for multi‑turn datasets (e.g., ALFWorld)."}
     )
     enable_cpu_offload: Optional[bool] = field(default=False)
+    backend: Optional[str] = field(
+        default=None,
+        metadata={"choices": ["huggingface", "vllm"], "help": "Inference backend for single-turn evaluation"}
+    )
+    min_accuracy: float = field(
+        default=0.0,
+        metadata={"help": "Process exit code is 1 when accuracy falls below this threshold"}
+    )
+    num_samples: int = field(
+        default=1,
+        metadata={"help": "Completions per prompt (pass@k; sampling is enabled automatically when > 1)"}
+    )
+    resume_from: Optional[str] = field(
+        default=None,
+        metadata={"help": "Path to a previous results.json; already-scored inputs are skipped"}
+    )
+    reference_results: Optional[str] = field(
+        default=None,
+        metadata={"help": "Path to a previous results.json for a paired McNemar comparison"}
+    )
     config: Optional[str] = field(
         default=None,
         metadata={"help": "Path to config file"}
+    )
+    ckpt_path: Optional[str] = field(
+        default=None,
+        metadata={"help": "MD checkpoint path override (reserved models); overrides md_cfg.ckpt_path"}
+    )
+    md_settings: Optional[str] = field(
+        default=None,
+        metadata={"help": "MD settings override (reserved models): module name (conf/X.py) or absolute .py path; sets MD_SETTINGS"}
+    )
+    repetition_penalty: Optional[float] = field(
+        default=None,
+        metadata={"help": "Repetition penalty for generation (forwarded to MD.generate; 1.0 = off)"}
     )
 
 @dataclass
@@ -229,9 +267,14 @@ class ModelLoader:
                 if not MD_SRC.exists():
                     logger.error(f"Failed to find {MD_SRC}")
                 sys.path.append(str(MD_SRC))
+                if getattr(model_args, 'md_settings', None):
+                    os.environ['MD_SETTINGS'] = model_args.md_settings
+                    logger.info(f"MD settings override: {model_args.md_settings}")
                 from md import MD
                 from utils import md_cfg
-                model = MD.from_pretrained(ckpt_path=md_cfg.ckpt_path)
+                ckpt = getattr(model_args, 'ckpt_path', None) or md_cfg.ckpt_path
+                logger.info(f"Loading MD checkpoint: {ckpt}")
+                model = MD.from_pretrained(ckpt_path=ckpt)
                 return model
             else:
                 raise ValueError(f"Unknown reserved model: {model_name}")
@@ -487,8 +530,22 @@ class ModelLoader:
             load_kwargs["torch_dtype"] = torch.float16
             logger.info("Loading model in 4-bit precision")
         else:
-            load_kwargs["torch_dtype"] = torch.float32
-            logger.info("Loading model with float32 precision")
+            dtype_arg = (getattr(model_args, "dtype", None) or "auto").lower()
+            if dtype_arg in ("float32", "fp32"):
+                load_kwargs["torch_dtype"] = torch.float32
+                logger.info("Loading model with float32 precision")
+            elif dtype_arg in ("bfloat16", "bf16", "bf16-true"):
+                load_kwargs["torch_dtype"] = torch.bfloat16
+                logger.info("Loading model with bfloat16 precision")
+            elif dtype_arg in ("float16", "fp16"):
+                load_kwargs["torch_dtype"] = torch.float16
+                logger.info("Loading model with float16 precision")
+            elif torch.cuda.is_available():
+                load_kwargs["torch_dtype"] = torch.bfloat16
+                logger.info("Loading model with bfloat16 precision (auto)")
+            else:
+                load_kwargs["torch_dtype"] = torch.float32
+                logger.info("Loading model with float32 precision (auto)")
         
         if model_args.cache_dir:
             load_kwargs["cache_dir"] = model_args.cache_dir
@@ -667,19 +724,25 @@ class BatchEvaluator:
         dataset: Any,
         max_length: int,
         decoding_scheme: str,
-        generation_kwargs: Optional[Dict[str, Any]] = None
-    ) -> Tuple[int, int, List[Dict], Dict[str, int], Dict[str, int]]:
+        generation_kwargs: Optional[Dict[str, Any]] = None,
+        use_chat_prompt: bool = False
+    ) -> Tuple[int, int, List[Dict], Dict[str, Any]]:
         use_quantization = hasattr(model, 'is_quantized') or (
             hasattr(model, 'config') and
             hasattr(model.config, 'quantization_config')
         )
+
+        start_time = time.perf_counter()
+        reserved = model_name in RESERVED_MODELS
+        x_text = BatchEvaluator._format_prompt_texts(x_text, tokenizer, use_chat_prompt, reserved=reserved)
 
         if use_quantization:
             logger.debug("Using quantization-aware device handling")
             encoding = BatchEvaluator._encode_inputs_no_device(
                 tokenizer,
                 x_text,
-                max_length
+                max_length,
+                add_special_tokens=not reserved
             )
         else:
             try:
@@ -689,14 +752,16 @@ class BatchEvaluator:
                     tokenizer,
                     x_text,
                     max_length,
-                    model_device
+                    model_device,
+                    add_special_tokens=not reserved
                 )
             except StopIteration:
                 logger.warning("Could not get model device, using default")
                 encoding = BatchEvaluator._encode_inputs_no_device(
                     tokenizer,
                     x_text,
-                    max_length
+                    max_length,
+                    add_special_tokens=not reserved
                 )
         
         generated_ids = BatchEvaluator._generate_text(
@@ -719,345 +784,105 @@ class BatchEvaluator:
             dataset
         )
         
-        return BatchEvaluator._process_results(
+        stats = BatchEvaluator._generation_stats(
+            generated_ids, encoding, tokenizer,
+            wall_seconds=time.perf_counter() - start_time
+        )
+        
+        batch_correct, batch_size, batch_outputs = BatchEvaluator._process_results(
             cleaned_texts,
+            generated_texts,
             x_text,
             y_text,
             dataset
         )
+        return batch_correct, batch_size, batch_outputs, stats
     
+    @staticmethod
+    def _format_prompt_texts(
+        x_text: List[str],
+        tokenizer: transformers.PreTrainedTokenizer,
+        use_chat_prompt: bool,
+        reserved: bool = False
+    ) -> List[str]:
+        """Wrap prompts in the tokenizer's chat template for TRL-trained models.
+
+        TRL RL trainers format single-turn conversations through the chat
+        template; plain-text prompts would be out-of-distribution for those
+        checkpoints.
+
+        Reserved (MD) models instead use MD's own prompt surface
+        (``Instruction: {question}\\n\\nResponse:``), so reformat the benchmark
+        prompt into that form before tokenization.
+        """
+        if reserved:
+            return [BatchEvaluator._md_prompt(x) for x in x_text]
+        if not use_chat_prompt or not getattr(tokenizer, "chat_template", None):
+            return x_text
+        try:
+            return [
+                tokenizer.apply_chat_template(
+                    [{"role": "user", "content": x}],
+                    tokenize=False,
+                    add_generation_prompt=True
+                )
+                for x in x_text
+            ]
+        except Exception as e:
+            logger.warning(f"Chat-template prompt formatting failed ({e}); using plain prompts.")
+            return x_text
+
+    @staticmethod
+    def _md_prompt(x: str) -> str:
+        """Convert an LLMReasonBench prompt into MD's ``Instruction: … Response:`` form.
+
+        LLMReasonBench numeric prompts are ``f"{instruction}\\n\\n{question}\\n\\n"``;
+        MD trains on ``f"Instruction: {question}\\n\\nResponse:"``. Split on the first
+        blank line to recover the question and re-wrap it.
+        """
+        parts = x.split("\n\n", 1)
+        question = parts[1].strip() if len(parts) > 1 else x.strip()
+        return f"Instruction: {question}\n\nResponse:"
+
+    @staticmethod
+    def _error_records(x_text: List[str], y_text: List[str], error: Exception) -> List[Dict[str, str]]:
+        """Per-sample failure records so failed batches stay in the denominator."""
+        message = str(error)[:200]
+        return [
+            {
+                "input": str(x),
+                "target": str(y),
+                "generated_text": "",
+                "result": "error",
+                "error": message,
+            }
+            for x, y in zip(x_text, y_text)
+        ]
+
     @staticmethod
     def _clean_generated_texts(
         generated_texts: List[str],
         dataset: Any
     ) -> List[str]:
-        cleaned_texts = []
+        """Shared cleaning pipeline (see scoring.py; also used by training eval)."""
+        import scoring
         dataset_type = dataset.__class__.__name__ if hasattr(dataset, '__class__') else 'unknown'
-        
-        for text in generated_texts:
-            if not text or not text.strip():
-                cleaned_texts.append("")
-                continue
-            
-            text = text.strip()
-            
-            text = BatchEvaluator._apply_general_cleaning(text)
-            
-            text = BatchEvaluator._apply_dataset_specific_cleaning(text, dataset_type)
-            
-            text = BatchEvaluator._extract_likely_answer(text, dataset_type)
-            
-            cleaned_texts.append(text)
-        
-        return cleaned_texts
-    
-    @staticmethod
-    def _apply_general_cleaning(text: str) -> str:
-        if not text:
-            return text
-        
-        conversational_patterns = [
-            (r'Okay,\s*let\'s see\s*', ''),
-            (r'Let me think\s*', ''),
-            (r'Hmm,\s*', ''),
-            (r'Wait,\s*', ''),
-            (r'Well,\s*', ''),
-            (r'So,\s*', ''),
-            (r'Now,\s*', ''),
-            (r'First,\s*', ''),
-            (r'Next,\s*', ''),
-            (r'Then,\s*', ''),
-            (r'Finally,\s*', ''),
-            (r'In summary,\s*', ''),
-            (r'To summarize,\s*', '')
-        ]
-        
-        for pattern, replacement in conversational_patterns:
-            text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
-        
-        
-        if COT_TOKEN_NAMES:
-            for token in COT_TOKEN_NAMES:
-                patterns_to_fix = [
-                    (rf'<{re.escape(token)}>\s*:\s*', f'<{token}>: '),
-                    (rf'<{re.escape(token)}>:\s+', f'<{token}>: '),
-                    (rf'<{re.escape(token)}>:(?!\s)', f'<{token}>: ')
-                ]
-                
-                for pattern, replacement in patterns_to_fix:
-                    text = re.sub(pattern, replacement, text)
-        
-        lines = text.split('\n')
-        cleaned_lines = []
-        
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            
-            is_cot_line = False
-            if COT_TOKEN_NAMES:
-                for token in COT_TOKEN_NAMES:
-                    if line.startswith(f'<{token}>:'):
-                        is_cot_line = True
-                        if ': ' in line:
-                            parts = line.split(': ', 1)
-                            if len(parts) == 2:
-                                tag, content = parts
-                                content = re.sub(r'\s+', ' ', content).strip()
-                                line = f'{tag}: {content}'
-                        break
-            
-            if not is_cot_line:
-                line = re.sub(r'\s+', ' ', line).strip()
-            
-            cleaned_lines.append(line)
-        
-        return '\n'.join(cleaned_lines)
-    
-    @staticmethod
-    def _apply_dataset_specific_cleaning(text: str, dataset_type: str) -> str:
-        if not text:
-            return text
-        
-        has_math_indicators = any(indicator in text.lower() for indicator in
-                                 ['$', '\\boxed', 'sqrt', 'frac', '^', 'pi', 'equation'])
-        
-        has_multiple_choice = any(pattern in text for pattern in
-                                 ['A)', 'B)', 'C)', 'D)', 'E)', 'F)', 'G)', 'H)', 'I)', 'J)', 'K)',
-                                  'A.', 'B.', 'C.', 'D.', 'E.', 'F.', 'G.', 'H.', 'I.', 'J.', 'K.'])
-        
-        has_code = any(pattern in text for pattern in
-                      ['def ', 'class ', 'import ', 'print(', 'return ', 'function'])
-        
-        if has_math_indicators:
-            text = BatchEvaluator._clean_math_content(text)
-        
-        if has_multiple_choice:
-            text = BatchEvaluator._clean_multiple_choice_content(text)
-        
-        if has_code:
-            text = BatchEvaluator._clean_code_content(text)
-        
-        return text
-    
-    @staticmethod
-    def _clean_math_content(text: str) -> str:
-        if not text:
-            return text
-        
-        boxed_pattern = r'\\boxed\{([^}]+)\}'
-        boxed_match = re.search(boxed_pattern, text)
-        if boxed_match:
-            return boxed_match.group(1).strip()
-        
-        math_patterns = [
-            r'\$\$([^$]+)\$\$',
-            r'\$([^$]+)\$',
-            r'\\\[([^\]]+)\\\]',
-            r'\\begin\{equation\}(.+?)\\end\{equation\}'
-        ]
-        
-        for pattern in math_patterns:
-            matches = re.findall(pattern, text, re.DOTALL)
-            if matches:
-                last_math = matches[-1].strip()
-                last_math = re.sub(r'\s+', ' ', last_math)
-                return last_math
-        
-        math_answer_patterns = [
-            r'=\s*([\d\.\+\-\*/\(\)\s]+)(?=[\s\.\n]|$)',
-            r'is\s*([\d\.\+\-\*/\(\)\s]+)(?=[\s\.\n]|$)'
-        ]
-        
-        for pattern in math_answer_patterns:
-            match = re.search(pattern, text, re.IGNORECASE)
-            if match:
-                answer = match.group(1).strip()
-                answer = re.sub(r'\s+', '', answer)
-                return answer
-        
-        return text
-    
-    @staticmethod
-    def _clean_multiple_choice_content(text: str) -> str:
-        if not text:
-            return text
-        
-        choice_patterns = [
-            r'[\(\[]?\s*([A-G])\s*[\)\]]',
-            r'Answer:\s*([A-G])',
-            r'Option\s*([A-G])',
-            r'Choice\s*([A-G])'
-        ]
-        
-        for pattern in choice_patterns:
-            matches = re.findall(pattern, text, re.IGNORECASE)
-            if matches:
-                return matches[-1].upper()
-        
-        lines = text.split('\n')
-        for line in reversed(lines):
-            line = line.strip()
-            if re.match(r'^[A-G][\.\)]\s*', line):
-                return line[0].upper()
-        
-        return text
-    
-    @staticmethod
-    def _clean_code_content(text: str) -> str:
-        if not text:
-            return text
-        
-        code_block_pattern = r'```(?:\w+)?\s*\n(.*?)\n```'
-        code_blocks = re.findall(code_block_pattern, text, re.DOTALL)
-        
-        if code_blocks:
-            return code_blocks[-1].strip()
-        
-        lines = text.split('\n')
-        code_lines = []
-        
-        for line in lines:
-            line = line.strip()
-            if any(pattern in line for pattern in
-                  ['def ', 'return ', 'print(', 'import ', 'from ', 'class ']):
-                code_lines.append(line)
-        
-        if code_lines:
-            return '\n'.join(code_lines[-3:])
-        
-        return text
-    
-    @staticmethod
-    def _extract_likely_answer(text: str, dataset_type: str) -> str:
-        if not text:
-            return text
-        
-        extraction_strategies = [
-            BatchEvaluator._extract_via_structured_patterns,
-            BatchEvaluator._extract_via_keywords,
-            BatchEvaluator._extract_via_numeric_patterns,
-            BatchEvaluator._extract_via_final_line
-        ]
-        
-        for strategy in extraction_strategies:
-            extracted = strategy(text)
-            if extracted and extracted.strip():
-                return extracted.strip()
-        
-        if len(text) > 200:
-            return text[-100:].strip()
-        
-        return text.strip()
-    
-    @staticmethod
-    def _extract_via_structured_patterns(text: str) -> str:
-        patterns = [
-            (r'Answer:\s*([^\n\.]+)', 1),
-            (r'The answer is:\s*([^\n\.]+)', 1),
-            (r'Final answer:\s*([^\n\.]+)', 1),
-            (r'Solution:\s*([^\n\.]+)', 1),
-            (r'Result:\s*([^\n\.]+)', 1),
-            (r'Therefore,\s*([^\n\.]+)', 1),
-            (r'Thus,\s*([^\n\.]+)', 1),
-            (r'Hence,\s*([^\n\.]+)', 1),
-            (r'So,\s*([^\n\.]+)', 1)
-        ]
-        
-        for pattern, group in patterns:
-            match = re.search(pattern, text, re.IGNORECASE)
-            if match:
-                answer = match.group(group).strip()
-                answer = re.sub(r'[\.\,\;\:\!\?]*$', '', answer)
-                return answer
-        
-        return ""
-    
-    @staticmethod
-    def _extract_via_keywords(text: str) -> str:
-        lines = text.split('\n')
-        answer_lines = []
-        
-        answer_keywords = ['answer', 'result', 'solution', 'final', 'therefore',
-                          'thus', 'hence', 'equals', 'is', 'are', 'gives']
-        
-        for line in lines:
-            line_lower = line.lower()
-            if any(keyword in line_lower for keyword in answer_keywords):
-                for keyword in answer_keywords:
-                    if keyword in line_lower:
-                        parts = re.split(keyword, line_lower, maxsplit=1, flags=re.IGNORECASE)
-                        if len(parts) > 1:
-                            answer = parts[1].strip()
-                            answer = re.sub(r'^[:\s]*', '', answer)
-                            if answer:
-                                answer_lines.append(answer)
-                        break
-        
-        if answer_lines:
-            return answer_lines[-1]
-        
-        return ""
-    
-    @staticmethod
-    def _extract_via_numeric_patterns(text: str) -> str:
-        numeric_patterns = [
-            r'=\s*([\d\.]+)',
-            r'is\s*([\d\.]+)',
-            r'are\s*([\d\.]+)',
-            r'equals\s*([\d\.]+)',
-            r'gives\s*([\d\.]+)'
-        ]
-        
-        for pattern in numeric_patterns:
-            matches = re.findall(pattern, text, re.IGNORECASE)
-            if matches:
-                return matches[-1]
-        
-        numbers = re.findall(r'-?\d+\.?\d*', text)
-        if numbers:
-            last_num = numbers[-1]
-            num_pos = text.rfind(last_num)
-            if num_pos >= 0:
-                context_start = max(0, num_pos - 30)
-                context_end = min(len(text), num_pos + len(last_num) + 30)
-                context = text[context_start:context_end].lower()
-                
-                if any(indicator in context for indicator in
-                      ['answer', 'result', 'solution', '=', 'is', 'are', 'equals']):
-                    return last_num
-        
-        return ""
-    
-    @staticmethod
-    def _extract_via_final_line(text: str) -> str:
-        lines = [line.strip() for line in text.split('\n') if line.strip()]
-        
-        if not lines:
-            return ""
-        
-        last_line = lines[-1]
-        
-        if len(last_line.split()) <= 10:
-            last_line = re.sub(r'^(Answer|Result|Solution|Final):?\s*', '',
-                              last_line, flags=re.IGNORECASE)
-            return last_line
-        
-        return ""
-    
+        return [scoring.clean_for_scoring(text, dataset_type) for text in generated_texts]
+
     @staticmethod
     def _encode_inputs_no_device(
         tokenizer: transformers.PreTrainedTokenizer,
         x_text: List[str],
         max_length: int,
+        add_special_tokens: bool = True,
     ) -> Dict[str, torch.Tensor]:
         return tokenizer(
             x_text,
             padding=True,
             truncation=True,
             max_length=max_length,
-            return_tensors='pt'
+            return_tensors='pt',
+            add_special_tokens=add_special_tokens,
         )
     
     @staticmethod
@@ -1065,14 +890,16 @@ class BatchEvaluator:
         tokenizer: transformers.PreTrainedTokenizer,
         x_text: List[str],
         max_length: int,
-        device: torch.device
+        device: torch.device,
+        add_special_tokens: bool = True,
     ) -> Dict[str, torch.Tensor]:
         encoding = tokenizer(
             x_text,
             padding=True,
             truncation=True,
             max_length=max_length,
-            return_tensors='pt'
+            return_tensors='pt',
+            add_special_tokens=add_special_tokens,
         )
         return {k: v.to(device) for k, v in encoding.items()}
     
@@ -1101,6 +928,19 @@ class BatchEvaluator:
         
         if generation_kwargs:
             default_kwargs.update(generation_kwargs)
+        
+        # Reproducibility: with the "default" scheme and no explicit sampling
+        # request, decode greedily instead of inheriting the checkpoint's
+        # generation_config sampling settings (which vary across models).
+        explicit_sampling = any(
+            k in (generation_kwargs or {})
+            for k in ("do_sample", "temperature", "top_p", "top_k", "num_beams")
+        )
+        if decoding_scheme == "default" and not explicit_sampling:
+            default_kwargs["do_sample"] = False
+            default_kwargs.pop("temperature", None)
+            default_kwargs.pop("top_p", None)
+            default_kwargs.pop("top_k", None)
         
         if decoding_scheme != "default":
             if decoding_scheme == "greedy":
@@ -1132,7 +972,7 @@ class BatchEvaluator:
                 )
         else:
             with torch.no_grad():
-                return model.generate(input_ids=encoding['input_ids'])
+                return model.generate(**_reserved_generate_kwargs(encoding, generation_kwargs))
     
     @staticmethod
     def _decode_generated_text(
@@ -1146,20 +986,83 @@ class BatchEvaluator:
                 skip_special_tokens=True
             )
         except Exception as e:
-            logger.error(f"Error decoding generated IDs: {e}")
+            logger.warning(f"Error decoding generated IDs: {e}")
             return [""] * len(generated_ids)
     
     @staticmethod
+    def _generation_stats(
+        generated_ids: torch.Tensor,
+        encoding: Dict[str, torch.Tensor],
+        tokenizer: transformers.PreTrainedTokenizer,
+        wall_seconds: float
+    ) -> Dict[str, Any]:
+        input_len = encoding['input_ids'].shape[1]
+        new_ids = generated_ids[:, input_len:]
+        eos = getattr(tokenizer, "eos_token_id", None)
+        pad = getattr(tokenizer, "pad_token_id", None)
+        lengths = []
+        stopped = 0
+        for row in new_ids.tolist():
+            n = 0
+            for t in row:
+                if eos is not None and t == eos:
+                    stopped += 1
+                    break
+                if pad is not None and t == pad:
+                    break
+                n += 1
+            lengths.append(n)
+        return {
+            "gen_lens": lengths,
+            "n_stopped": stopped,
+            "total_tokens": sum(lengths),
+            "wall_time_seconds": round(wall_seconds, 2),
+        }
+
+    @staticmethod
+    def _aggregate_stats(stats_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if not stats_list:
+            return {}
+        lengths = [l for s in stats_list for l in s.get("gen_lens", [])]
+        stopped = sum(s.get("n_stopped", 0) for s in stats_list)
+        total_tokens = sum(s.get("total_tokens", 0) for s in stats_list)
+        wall = sum(s.get("wall_time_seconds", 0.0) for s in stats_list)
+        if not lengths:
+            return {
+                "gen_len_min": 0,
+                "gen_len_mean": 0.0,
+                "gen_len_p95": 0,
+                "gen_len_max": 0,
+                "eos_rate": 0.0,
+                "tokens_per_second": 0.0,
+                "wall_time_seconds": round(wall, 2),
+                "n_samples": 0,
+            }
+        n = len(lengths)
+        sl = sorted(lengths)
+        return {
+            "gen_len_min": sl[0],
+            "gen_len_mean": round(sum(sl) / n, 1),
+            "gen_len_p95": sl[min(n - 1, int(0.95 * n))],
+            "gen_len_max": sl[-1],
+            "eos_rate": round(stopped / n, 4),
+            "tokens_per_second": round(total_tokens / max(wall, 1e-6), 2),
+            "wall_time_seconds": round(wall, 2),
+            "n_samples": n,
+        }
+
+    @staticmethod
     def _process_results(
         generated_texts: List[str],
+        raw_texts: List[str],
         x_text: List[str],
         y_text: List[str],
         dataset: Any
-    ) -> Tuple[int, int, List[Dict], Dict[str, int], Dict[str, int]]:
+    ) -> Tuple[int, int, List[Dict]]:
         batch_correct = 0
         batch_outputs = []
         
-        for text, x, y in zip(generated_texts, x_text, y_text):
+        for i, (text, x, y) in enumerate(zip(generated_texts, x_text, y_text)):
             text, x, y = str(text), str(x), str(y)
             
             try:
@@ -1171,12 +1074,23 @@ class BatchEvaluator:
             except Exception as e:
                 logger.warning(f"Error checking correctness: {e}")
                 result = 'error'
+
+            # Raw-text score (no cleaning) for pipeline-transparency: quantifies
+            # the difference between the raw and cleaned scoring paths.
+            result_raw = 'error'
+            try:
+                raw_text = str(raw_texts[i]) if i < len(raw_texts) else ""
+                result_raw = 'correct' if dataset.is_correct(raw_text, y) else 'wrong'
+            except Exception:
+                pass
             
             batch_outputs.append({
                 'input': x,
                 'target': y,
                 'generated_text': text,
-                'result': result
+                'raw_generated_text': str(raw_texts[i]) if i < len(raw_texts) else "",
+                'result': result,
+                'result_raw': result_raw,
             })
         
         return batch_correct, len(x_text), batch_outputs
@@ -1479,7 +1393,7 @@ def evaluate_multiturn(
         ).to(model.device)
 
         with torch.no_grad():
-            outputs = model.generate(**inputs, **generation_kwargs)
+            outputs = _safe_generate(model, inputs, generation_kwargs)
 
         generated = tokenizer.decode(
             outputs[0][inputs.input_ids.shape[1]:],
@@ -1511,6 +1425,267 @@ def evaluate_multiturn(
 
     return total_correct, total_examples, all_outputs
 
+def wilson_interval(k: int, n: int, z: float = 1.96) -> Tuple[float, float]:
+    """Wilson score interval for a proportion, clamped to [0, 1]."""
+    if n == 0:
+        return 0.0, 0.0
+    p = k / n
+    denom = 1 + z * z / n
+    centre = p + z * z / (2 * n)
+    margin = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    lo = max(0.0, (centre - margin) / denom)
+    hi = min(1.0, (centre + margin) / denom)
+    return lo, hi
+
+
+def mcnemar_test(
+    a_correct: List[bool],
+    b_correct: List[bool],
+    continuity: bool = True
+) -> Tuple[float, float]:
+    """McNemar's test on two correctness vectors; returns (statistic, p_value)."""
+    if len(a_correct) != len(b_correct):
+        raise ValueError("Correctness vectors must have equal length")
+    a_only = sum(1 for x, y in zip(a_correct, b_correct) if x and not y)
+    b_only = sum(1 for x, y in zip(a_correct, b_correct) if not x and y)
+    discordant = a_only + b_only
+    if discordant == 0:
+        return 0.0, 1.0
+    diff = max(abs(a_only - b_only) - (1 if continuity else 0), 0)
+    statistic = (diff ** 2) / discordant
+    p = 2 * (1 - 0.5 * (1 + math.erf(math.sqrt(statistic) / math.sqrt(2))))
+    return statistic, min(1.0, max(0.0, p))
+
+
+def evaluate_single_turn_vllm(
+    model_name: str,
+    tokenizer: transformers.PreTrainedTokenizer,
+    dataset: Any,
+    model_args: ModelArguments,
+    generation_kwargs: Dict[str, Any],
+    use_chat_prompt: bool = False,
+    seed: int = 42,
+    num_samples: int = 1,
+    resume_records: Optional[Dict[str, Dict[str, Any]]] = None
+) -> Tuple[int, int, List[Dict], Dict[str, Any]]:
+    """Single-turn evaluation through the vLLM backend (fast batched decoding).
+
+    Supports standard HF/PEFT checkpoints; reserved (md) models and multi-turn
+    datasets are not supported on this backend. Supports pass@k via n=num_samples
+    and resume via resume_records.
+    """
+    from vllm import LLM, SamplingParams
+
+    resume_records = resume_records or {}
+    logger.info("Loading model with vLLM backend...")
+    dtype = "bfloat16" if torch.cuda.is_available() else "float32"
+    llm = LLM(
+        model=model_name,
+        trust_remote_code=True,
+        dtype=dtype,
+        gpu_memory_utilization=0.9,
+    )
+
+    # Respect dataset sampling: fetch x/y through the dataset interface instead
+    # of the raw .x/.y attributes (SampledDataset has no such attributes).
+    if hasattr(dataset, "x") and hasattr(dataset, "y") and len(dataset) == len(dataset.x):
+        all_xs = [str(x) for x in dataset.x]
+        all_ys = [str(y) for y in dataset.y]
+    else:
+        all_xs, all_ys = [], []
+        for i in range(len(dataset)):
+            item = dataset[i]
+            all_xs.append(str(item.get("x", "")))
+            all_ys.append(str(item.get("y", "")))
+
+    # Resume: skip already-scored inputs.
+    xs, ys = [], []
+    for x, y in zip(all_xs, all_ys):
+        if str(x) not in resume_records:
+            xs.append(x)
+            ys.append(y)
+
+    prompts = BatchEvaluator._format_prompt_texts(xs, tokenizer, use_chat_prompt)
+    max_tokens = int(generation_kwargs.get("max_new_tokens") or model_args.max_length or 512)
+    temperature = float(generation_kwargs.get("temperature", 0.0))
+    if num_samples > 1 and temperature <= 0.0:
+        temperature = 0.7
+        logger.info(f"pass@{num_samples}: enabling sampling (temperature 0.7) for diversity")
+    sampling = SamplingParams(
+        n=num_samples,
+        temperature=temperature,
+        top_p=float(generation_kwargs.get("top_p", 1.0)),
+        top_k=int(generation_kwargs.get("top_k", -1)),
+        max_tokens=max_tokens,
+        seed=seed,
+    )
+
+    start = time.perf_counter()
+    outputs = llm.generate(prompts, sampling) if prompts else []
+    wall = time.perf_counter() - start
+
+    correct = 0
+    size = 0
+    records = []
+    lengths = []
+    stopped = 0
+
+    def _score_record(x, y, raw, clean, sample_idx):
+        nonlocal correct, size
+        try:
+            ok = dataset.is_correct(clean, str(y))
+            result = "correct" if ok else "wrong"
+        except Exception as e:
+            logger.warning(f"Error checking correctness: {e}")
+            result = "error"
+            ok = False
+        result_raw = "error"
+        try:
+            result_raw = "correct" if dataset.is_correct(raw, str(y)) else "wrong"
+        except Exception:
+            pass
+        if sample_idx == 0:  # accuracy@1 denominator only counts the first sample
+            if result == "correct":
+                correct += 1
+            size += 1
+        return result, result_raw
+
+    for x, y, o in zip(xs, ys, outputs):
+        completions = list(getattr(o, "outputs", None) or [])
+        for sample_idx, completion in enumerate(completions):
+            raw = str(getattr(completion, "text", "") or "")
+            clean = scoring_clean_for(raw, dataset)
+            result, result_raw = _score_record(x, y, raw, clean, sample_idx)
+            token_ids = getattr(completion, "token_ids", None)
+            if not token_ids:
+                try:
+                    token_ids = tokenizer(raw).input_ids
+                except Exception:
+                    token_ids = []
+            lengths.append(len(token_ids))
+            if getattr(completion, "finish_reason", None) == "stop":
+                stopped += 1
+            records.append({
+                "input": str(x),
+                "target": str(y),
+                "generated_text": clean,
+                "raw_generated_text": raw,
+                "result": result,
+                "result_raw": result_raw,
+                "sample_index": sample_idx,
+            })
+
+    # Merge resumed records (counted for the pass-0 accuracy).
+    if resume_records:
+        for rec in resume_records.values():
+            rec.setdefault("sample_index", 0)
+            if rec.get("result") == "correct":
+                correct += 1
+            size += 1
+        records = list(resume_records.values()) + records
+
+    stats = BatchEvaluator._aggregate_stats([{
+        "gen_lens": lengths,
+        "n_stopped": stopped,
+        "total_tokens": sum(lengths),
+        "wall_time_seconds": round(wall, 2),
+    }])
+    stats["backend"] = "vllm"
+    return correct, size, records, stats
+
+
+def scoring_clean_for(text: str, dataset: Any) -> str:
+    import scoring
+    dataset_type = dataset.__class__.__name__ if hasattr(dataset, '__class__') else 'unknown'
+    return scoring.clean_for_scoring(text, dataset_type)
+
+
+def compute_pass_at_k(records: List[Dict[str, Any]], k: int) -> float:
+    """Fraction of prompts with at least one correct completion among k samples."""
+    from collections import defaultdict
+    by_input = defaultdict(list)
+    for r in records:
+        ok = r.get("result") == "correct"
+        by_input[str(r.get("input"))].append(ok)
+    if not by_input:
+        return 0.0
+    return sum(1 for v in by_input.values() if any(v[:k])) / len(by_input)
+
+
+def _normalize_env_reset(reset_result: Any) -> Tuple[Any, float, bool, Dict[str, Any], bool]:
+    """Normalize interactive-env reset results across dataset families.
+
+    Returns ``(obs, reward, done, info, list_style)`` where ``list_style`` is
+    True for ALFWorld-style envs (reset → (obs_list, info_dict)) and False for
+    ARC3-style envs (reset → (obs_text, reward, done, info)).
+    """
+    if isinstance(reset_result, tuple) and len(reset_result) == 4 and isinstance(reset_result[0], str):
+        obs, reward, done, info = reset_result
+        info = dict(info or {})
+        if "available_commands" in info:
+            info.setdefault("admissible_commands", info["available_commands"])
+        return obs, float(reward), bool(done), info, False
+    if isinstance(reset_result, tuple) and len(reset_result) == 2:
+        obs_list, info_dict = reset_result
+        obs = obs_list[0]
+        info = {k: v[0] for k, v in info_dict.items()} if info_dict else {}
+        return obs, 0.0, False, info, True
+    return str(reset_result), 0.0, False, {}, False
+
+
+def _normalize_env_step(step_result: Any, list_style: bool) -> Tuple[Any, float, bool, Dict[str, Any]]:
+    """Normalize interactive-env step results across dataset families."""
+    if list_style:
+        obs_list, reward_list, done_list, info_dict = step_result
+        obs = obs_list[0]
+        reward = reward_list[0]
+        done = done_list[0]
+        info = {k: v[0] for k, v in info_dict.items()} if info_dict else {}
+        return obs, float(reward), bool(done), info
+    if isinstance(step_result, tuple) and len(step_result) == 4:
+        obs, reward, done, info = step_result
+        info = dict(info or {})
+        if "available_commands" in info:
+            info.setdefault("admissible_commands", info["available_commands"])
+        return obs, float(reward), bool(done), info
+    return str(step_result), 0.0, False, {}
+
+
+def _reserved_generate_kwargs(inputs, generation_kwargs):
+    """Build the kwargs a reserved (MD) model accepts.
+
+    ``MD.generate`` supports only ``input_ids``, ``max_new_tokens``, and
+    ``repetition_penalty``. Everything else (attention_mask, temperature,
+    top_p, do_sample, num_beams, ...) is dropped so reserved models can be
+    evaluated without a TypeError.
+    """
+    kwargs = {"input_ids": inputs["input_ids"]}
+    for key in ("max_new_tokens", "repetition_penalty"):
+        if key in generation_kwargs:
+            kwargs[key] = generation_kwargs[key]
+    return kwargs
+
+
+def _safe_generate(model, inputs, generation_kwargs):
+    """Generate with the full kwargs, falling back to the reserved-model call.
+
+    MD-style reserved models accept only ``generate(input_ids=...)``; a TypeError
+    on the full call therefore retries with the supported reserved signature
+    (input_ids + max_new_tokens + repetition_penalty).
+    """
+    try:
+        return model.generate(**inputs, **generation_kwargs)
+    except TypeError as e:
+        try:
+            out = model.generate(**_reserved_generate_kwargs(inputs, generation_kwargs))
+        except TypeError:
+            raise e
+        logger.warning(
+            f"model.generate rejected extra kwargs ({e}); used reserved-model call."
+        )
+        return out
+
+
 def evaluate_interactive(
     model: torch.nn.Module,
     tokenizer: transformers.PreTrainedTokenizer,
@@ -1536,9 +1711,8 @@ def evaluate_interactive(
 
         try:
             env = dataset.create_interactive_env(sample, split)
-            obs_list, info_dict = env.reset()
-            obs = obs_list[0]
-            info = {k: v[0] for k, v in info_dict.items()}
+            reset_result = env.reset()
+            obs, _init_reward, _init_done, info, list_style = _normalize_env_reset(reset_result)
         except Exception as e:
             logger.error(f"Failed to initialize environment for task {task_id}: {e}")
             all_outputs.append({
@@ -1611,7 +1785,7 @@ def evaluate_interactive(
             ).to(model.device)
 
             with torch.no_grad():
-                outputs = model.generate(**inputs, **generation_kwargs)
+                outputs = _safe_generate(model, inputs, generation_kwargs)
 
             generated_text = tokenizer.decode(
                 outputs[0][inputs.input_ids.shape[1]:],
@@ -1620,31 +1794,62 @@ def evaluate_interactive(
 
             action = dataset.parse_action(generated_text, flat_commands)
             if action is None:
-                logger.debug(f"Failed to parse action from: {generated_text[:100]}")
-                if flat_commands:
-                    action = random.choice(flat_commands)
-                    logger.warning(f"Using random fallback action: {action}")
-                else:
+                # One retry with an explicit format reminder; no random fallback.
+                retry_suffix = (
+                    f"\n\nREMINDER: respond with exactly two lines:\n"
+                    f"Think: <your reasoning>\n"
+                    f"Act: <one of: {', '.join(flat_commands)}>"
+                )
+                try:
+                    retry_inputs = tokenizer(
+                        prompt + retry_suffix,
+                        return_tensors="pt",
+                        truncation=True,
+                        max_length=model_args.max_length
+                    ).to(model.device)
+                    with torch.no_grad():
+                        retry_outputs = _safe_generate(model, retry_inputs, generation_kwargs)
+                    retry_text = tokenizer.decode(
+                        retry_outputs[0][retry_inputs.input_ids.shape[1]:],
+                        skip_special_tokens=True
+                    )
+                    action = dataset.parse_action(retry_text, flat_commands)
+                except Exception as e:
+                    logger.debug(f"Retry generation failed: {e}")
+                if action is None:
+                    logger.warning(
+                        f"Failed to parse an action twice for task {task_id}; "
+                        f"ending episode (no random fallback is taken)."
+                    )
                     break
 
             try:
-                obs_list, reward_list, done_list, info_dict = env.step([action])
-                obs = obs_list[0]
-                reward = reward_list[0]
-                done = done_list[0]
-                info = {k: v[0] for k, v in info_dict.items()}
+                step_arg = action if list_style else dataset.string_to_action(env, action)
+                step_result = env.step([step_arg]) if list_style else env.step(step_arg)
+                obs, reward, done, info = _normalize_env_step(step_result, list_style)
             except Exception as e:
                 logger.error(f"Environment step failed for task {task_id}: {e}")
                 break
 
+            # Compact history: capped observation + change summary.
+            hist_obs = obs
+            obs_cap = getattr(dataset, "history_obs_limit", 1200)
+            if len(obs) > obs_cap:
+                hist_obs = obs[:obs_cap] + f"\n... (observation truncated, {len(obs)} chars total)"
+            changes = info.get("changed_cells") or []
+            if changes:
+                hist_obs += "\nChanges: " + " ".join(
+                    f"({r},{c}):{old}->{new}" for r, c, old, new in changes
+                )
+
             history.append({
-                'observation': obs,
+                'observation': hist_obs,
                 'action': action,
                 'admissible_commands': flat_commands.copy()
             })
             step_count += 1
 
-        success = (reward == 1)
+        success = bool(info.get("success")) or (reward == 1)
 
         if not success and hasattr(dataset, 'infer_success_from_obs'):
             if dataset.infer_success_from_obs(obs):
@@ -1762,29 +1967,66 @@ def evaluate() -> float:
                 logger.warning(f"Failed to create CoT delimiters: {e}")
                 cot_tokens = []
         else:
-            logger.info("CoT delimiters disabled")
+            # TRL training saves the tokenizer with CoT delimiters already added
+            # (train.py create_cot_tokens runs for the shared tokenizer). Re-run
+            # the (idempotent) creation defensively and warn on vocab mismatch.
+            try:
+                cot_tokens = create_cot_tokens(config, tokenizer)
+                if cot_tokens:
+                    logger.info(f"Verified {len(cot_tokens)} CoT delimiters present for TRL checkpoint")
+                from transformers import AutoConfig
+                orig_config = AutoConfig.from_pretrained(model_name)
+                orig_vocab_size = orig_config.vocab_size
+                if len(tokenizer) != orig_vocab_size and len(tokenizer) - orig_vocab_size != len(cot_tokens):
+                    logger.warning(
+                        f"Tokenizer/model vocab mismatch for TRL checkpoint: "
+                        f"tokenizer={len(tokenizer)}, base model={orig_vocab_size}, "
+                        f"cot_tokens={len(cot_tokens)}. Delimiter tokens may be out-of-vocabulary."
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to verify CoT delimiters for TRL checkpoint: {e}")
 
-        logger.info("Loading model...")
-        model = ModelLoader.load(
-            model_args=model_args,
-            model_name=model_name,
-            input_embedding_file=input_embedding_file,
-            output_embedding_file=output_embedding_file,
-            num_new_tokens=num_new_tokens,
-            checkpoint_dir=checkpoint_dir
-        )
+        if getattr(model_args, "backend", None) == "vllm":
+            logger.info("Skipping HuggingFace model load (vLLM backend handles inference)")
+            model = None
+        else:
+            logger.info("Loading model...")
+            model = ModelLoader.load(
+                model_args=model_args,
+                model_name=model_name,
+                input_embedding_file=input_embedding_file,
+                output_embedding_file=output_embedding_file,
+                num_new_tokens=num_new_tokens,
+                checkpoint_dir=checkpoint_dir
+            )
 
-        logger.info("=" * 60)
-        logger.info("MODEL CONFIGURATION SUMMARY")
-        logger.info("=" * 60)
-        logger.info(f"PEFT Model Class: {type(model).__name__}")
-        logger.info(f"TRL Fine-tuning Status: {is_trl_trained_model}")
-        logger.info(f"Chain-of-Thought Delimiters: {num_new_tokens}")
-        logger.info(f"Active Device: {next(model.parameters()).device}")
-        logger.info("=" * 60)
+        if model is not None:
+            logger.info("=" * 60)
+            logger.info("MODEL CONFIGURATION SUMMARY")
+            logger.info("=" * 60)
+            logger.info(f"PEFT Model Class: {type(model).__name__}")
+            logger.info(f"TRL Fine-tuning Status: {is_trl_trained_model}")
+            logger.info(f"Chain-of-Thought Delimiters: {num_new_tokens}")
+            logger.info(f"Active Device: {next(model.parameters()).device}")
+            logger.info("=" * 60)
 
-    model.eval()
-    logger.info("Model set to evaluation mode")
+    if model is not None:
+        model.eval()
+        logger.info("Model set to evaluation mode")
+
+    # Reproducible generation: seed torch before any decoding.
+    torch.manual_seed(data_args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(data_args.seed)
+    logger.info(f"Generation seed set: {data_args.seed}")
+
+    # TRL RL checkpoints were trained on chat-template conversations; format
+    # their eval prompts the same way.
+    use_chat_prompt = bool(
+        is_trl_trained_model and getattr(tokenizer, "chat_template", None)
+    )
+    if use_chat_prompt:
+        logger.info("Using chat-template prompt format for TRL-trained checkpoint")
 
     try:
         data_class = DatasetManager.get_data_class(data_args.dataset)
@@ -1832,6 +2074,8 @@ def evaluate() -> float:
         generation_kwargs["num_beams"] = model_args.num_beams
     if model_args.do_sample is not None:
         generation_kwargs["do_sample"] = model_args.do_sample
+    if getattr(model_args, "repetition_penalty", None) is not None:
+        generation_kwargs["repetition_penalty"] = model_args.repetition_penalty
 
     if model_args.generation_config:
         try:
@@ -1852,7 +2096,40 @@ def evaluate() -> float:
         for key, value in generation_kwargs.items():
             logger.info(f"  {key}: {value}")
 
-    if is_multiturn_dataset(dataset):
+    num_samples = max(1, int(getattr(model_args, "num_samples", 1) or 1))
+    resume_records = {}
+    if getattr(model_args, "resume_from", None):
+        try:
+            with open(model_args.resume_from, "r", encoding="utf-8") as f:
+                resume_records = {str(pred.get("input")): pred
+                                  for pred in json.load(f).get("predictions", [])}
+            logger.info(f"Resume: loaded {len(resume_records)} already-scored inputs")
+        except Exception as e:
+            logger.warning(f"Resume file not loaded ({e}); starting fresh")
+            resume_records = {}
+
+    all_stats: List[Dict[str, Any]] = []
+
+    if getattr(model_args, "backend", None) == "vllm":
+        if is_multiturn_dataset(dataset):
+            logger.error("--backend vllm supports single-turn datasets only")
+            raise SystemExit(1)
+        if model_name in RESERVED_MODELS:
+            logger.error("--backend vllm does not support reserved models")
+            raise SystemExit(1)
+        total_correct, total_examples, all_outputs, vllm_stats = evaluate_single_turn_vllm(
+            model_name=model_name,
+            tokenizer=tokenizer,
+            dataset=dataset,
+            model_args=model_args,
+            generation_kwargs=generation_kwargs,
+            use_chat_prompt=use_chat_prompt,
+            seed=data_args.seed,
+            num_samples=num_samples,
+            resume_records=resume_records,
+        )
+        all_stats = [vllm_stats] if vllm_stats else []
+    elif is_multiturn_dataset(dataset):
         if model_args.interactive:
             logger.info("Using interactive environment evaluation (multi‑turn)")
             total_correct, total_examples, all_outputs = evaluate_interactive(
@@ -1884,36 +2161,135 @@ def evaluate() -> float:
         total_examples = 0
         all_outputs = []
 
-        with tqdm(dataloader, desc="Evaluation", unit="batch") as progress_bar:
-            for batch_idx, batch in enumerate(progress_bar):
-                x_text, y_text = batch['x'], batch['y']
-                try:
-                    batch_correct, batch_size, batch_outputs = BatchEvaluator.evaluate(
-                        model=model,
-                        model_name=model_name,
-                        tokenizer=tokenizer,
-                        x_text=x_text,
-                        y_text=y_text,
-                        dataset=dataset,
-                        max_length=model_args.max_length,
-                        decoding_scheme=model_args.decoding_scheme,
-                        generation_kwargs=generation_kwargs
-                    )
-                except Exception as e:
-                    logger.error(f"Error evaluating batch {batch_idx}: {e}")
-                    continue
+        for sample_idx in range(num_samples):
+            pass_kwargs = dict(generation_kwargs)
+            if num_samples > 1 and not any(
+                k in pass_kwargs for k in ("do_sample", "temperature", "top_p", "top_k")
+            ):
+                pass_kwargs["do_sample"] = True
+                pass_kwargs["temperature"] = 0.7
+                logger.info(f"pass@{num_samples}: enabling sampling (temperature 0.7) for diversity")
+            if num_samples > 1:
+                pass_seed = data_args.seed + sample_idx
+                torch.manual_seed(pass_seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(pass_seed)
+                logger.info(f"pass@{num_samples}: sample {sample_idx + 1}/{num_samples}, seed {pass_seed}")
 
-                total_correct += batch_correct
-                total_examples += batch_size
-                all_outputs.extend(batch_outputs)
+            skip_inputs = set(resume_records.keys()) if sample_idx == 0 else set()
 
+            with tqdm(dataloader, desc=f"Evaluation pass {sample_idx + 1}/{num_samples}", unit="batch") as progress_bar:
+                for batch_idx, batch in enumerate(progress_bar):
+                    x_text, y_text = batch['x'], batch['y']
+                    if skip_inputs:
+                        keep = [i for i, x in enumerate(x_text) if str(x) not in skip_inputs]
+                        if not keep:
+                            continue
+                        x_text = [x_text[i] for i in keep]
+                        y_text = [y_text[i] for i in keep]
+
+                    batch_stats = None
+                    try:
+                        (batch_correct, batch_size, batch_outputs,
+                         batch_stats) = BatchEvaluator.evaluate(
+                            model=model,
+                            model_name=model_name,
+                            tokenizer=tokenizer,
+                            x_text=x_text,
+                            y_text=y_text,
+                            dataset=dataset,
+                            max_length=model_args.max_length,
+                            decoding_scheme=model_args.decoding_scheme,
+                            generation_kwargs=pass_kwargs,
+                            use_chat_prompt=use_chat_prompt
+                        )
+                    except Exception as e:
+                        # Batch failures are recorded per-sample and stay in the
+                        # denominator; the run continues and results are still saved.
+                        logger.warning(f"Error evaluating batch {batch_idx}: {e}")
+                        try:
+                            batch_outputs = BatchEvaluator._error_records(x_text, y_text, e)
+                            batch_size = len(batch_outputs)
+                            batch_correct = 0
+                        except Exception as e2:
+                            logger.warning(f"Could not record batch {batch_idx} failure: {e2}")
+                            continue
+
+                    for rec in batch_outputs:
+                        rec["sample_index"] = sample_idx
+                    if sample_idx == 0:
+                        total_correct += batch_correct
+                        total_examples += batch_size
+                    all_outputs.extend(batch_outputs)
+                    if batch_stats:
+                        all_stats.append(batch_stats)
+
+            if sample_idx == 0:
                 current_accuracy = total_correct / total_examples if total_examples > 0 else 0
-                progress_bar.set_postfix({
-                    'accuracy': f'{current_accuracy:.4f}',
-                    'correct': f'{total_correct}/{total_examples}'
-                })
+                logger.info(f"Pass 1 accuracy: {current_accuracy:.4f} ({total_correct}/{total_examples})")
+
+        if resume_records:
+            for rec in resume_records.values():
+                rec.setdefault("sample_index", 0)
+                if rec.get("result") == "correct":
+                    total_correct += 1
+                total_examples += 1
+            all_outputs = list(resume_records.values()) + all_outputs
+            logger.info(f"Merged {len(resume_records)} resumed records; total outputs {len(all_outputs)}")
 
     final_accuracy = total_correct / total_examples if total_examples > 0 else 0
+
+    stats = BatchEvaluator._aggregate_stats(all_stats)
+    ci_lo, ci_hi = wilson_interval(total_correct, total_examples)
+    stats["wilson_ci_95"] = [round(ci_lo, 4), round(ci_hi, 4)]
+
+    if num_samples > 1 or resume_records:
+        stats["pass_at_k"] = {
+            "k": num_samples,
+            "value": round(compute_pass_at_k(all_outputs, num_samples), 4),
+        }
+
+    paired = None
+    if getattr(model_args, "reference_results", None):
+        try:
+            with open(model_args.reference_results, "r", encoding="utf-8") as f:
+                ref_results = json.load(f)
+            ref_preds = {
+                str(p.get("input")): p.get("result") == "correct"
+                for p in ref_results.get("predictions", [])
+            }
+            cur_preds = {
+                str(p.get("input")): p.get("result") == "correct"
+                for p in all_outputs
+            }
+            common = [k for k in cur_preds if k in ref_preds]
+            if len(common) >= 2:
+                a_correct = [cur_preds[k] for k in common]
+                b_correct = [ref_preds[k] for k in common]
+                stat, p_value = mcnemar_test(a_correct, b_correct)
+                paired = {
+                    "reference": model_args.reference_results,
+                    "n_matched": len(common),
+                    "accuracy_current": round(sum(a_correct) / len(common), 4),
+                    "accuracy_reference": round(sum(b_correct) / len(common), 4),
+                    "mcnemar_statistic": round(stat, 4),
+                    "p_value": round(p_value, 6),
+                    "significant": p_value < 0.05,
+                }
+                logger.info(
+                    f"Paired comparison vs reference: n={len(common)}, "
+                    f"acc={paired['accuracy_current']:.3f} vs {paired['accuracy_reference']:.3f}, "
+                    f"p={p_value:.4f}"
+                )
+            else:
+                logger.warning(
+                    f"Paired comparison skipped: fewer than 2 samples matched "
+                    f"({len(common)} of {len(cur_preds)}) against {model_args.reference_results}"
+                )
+        except Exception as e:
+            logger.warning(f"Paired comparison failed: {e}")
+    stats["paired_vs_reference"] = paired
+    config["stats"] = stats
 
     logger.info(f"Model type: {'TRL-trained PEFT' if is_trl_trained_model else 'Standard model'}")
     logger.info(f"Total examples evaluated: {total_examples}")
@@ -1925,8 +2301,16 @@ def evaluate() -> float:
         try:
             config['model_info'] = {
                 'is_trl_trained': is_trl_trained_model,
-                'model_type': type(model).__name__,
+                'model_type': type(model).__name__ if model is not None else 'vllm',
                 'checkpoint_dir': str(checkpoint_dir) if checkpoint_dir else None
+            }
+            config['generation'] = {
+                'seed': data_args.seed,
+                'decoding_scheme': model_args.decoding_scheme,
+                'kwargs': generation_kwargs,
+                'eval_prompt_format': 'chat' if use_chat_prompt else 'plain',
+                'dtype': getattr(model_args, 'dtype', None) or 'auto',
+                'backend': getattr(model_args, 'backend', None) or 'huggingface',
             }
             ResultSaver.save(
                 model_args, data_args, all_outputs,
@@ -1937,6 +2321,10 @@ def evaluate() -> float:
             logger.error(f"Failed to save results: {e}")
     else:
         logger.info("Results saving disabled (save_result=False)")
+
+    global _LAST_MIN_ACCURACY, _LAST_TOTAL_EXAMPLES
+    _LAST_MIN_ACCURACY = float(getattr(model_args, "min_accuracy", 0.0) or 0.0)
+    _LAST_TOTAL_EXAMPLES = int(total_examples or 0)
 
     return final_accuracy
 
@@ -1966,7 +2354,14 @@ def evaluate_rl_checkpoint(checkpoint_path: str, dataset_name: str, **kwargs) ->
 if __name__ == "__main__":
     try:
         accuracy = evaluate()
-        sys.exit(0 if accuracy > 0 else 1)
+        min_acc = getattr(sys.modules[__name__], "_LAST_MIN_ACCURACY", 0.0)
+        total = getattr(sys.modules[__name__], "_LAST_TOTAL_EXAMPLES", 0)
+        if total == 0:
+            logger.error("Evaluation produced no examples; exiting with failure")
+            sys.exit(1)
+        sys.exit(0 if accuracy >= min_acc else 1)
+    except SystemExit:
+        raise
     except Exception as e:
         logger.error(f"Evaluation failed: {e}")
         import traceback

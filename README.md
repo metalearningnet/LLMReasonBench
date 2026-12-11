@@ -102,21 +102,45 @@ For multi‑turn datasets, the evaluator automatically detects the format.
 - Without `--interactive`, it performs **offline evaluation** by comparing the generated final action with the recorded expert action.
 - With `--interactive`, it launches the actual environment (ALFWorld or ARC‑3) and measures **task success rate**.
 
+### Evaluating an MD (Memory Disentangling) checkpoint
+
+The reserved `targets/md` path loads an MD checkpoint through the MD wrapper (preserving the
+memory state that a generic HF/PEFT loader would drop). Point it at a specific checkpoint and its
+matching settings module:
+
+```bash
+# Clone/copy MD into targets/md (or symlink it), then evaluate:
+./run.sh --eval --model targets/md --dataset gsm8k \
+    --ckpt-path /path/to/md/output/compare/<id>/md.pt \
+    --md-settings /path/to/md/output/compare/<id>/settings.py \
+    --repetition-penalty 1.2
+```
+
+- `--ckpt-path` overrides the MD checkpoint (default: `md_cfg.ckpt_path`).
+- `--md-settings` selects the MD settings module — a `conf/*.py` module name or an absolute `.py`
+  path. The per-row `settings.py` written by MD's `compare.py systems` is the correct match for a
+  trained checkpoint.
+- `--repetition-penalty` is forwarded to `MD.generate` (1.0 = off; MD's `conf/compare_fusion.json`
+  uses 1.2).
+
 ## 📊 Model Evaluation
 
 The evaluation script supports:
 - Standard Hugging Face models
 - PEFT adapters
-- vLLM accelerated inference
-- OpenAI API models (with `--backend api`)
+- vLLM accelerated inference (single-turn datasets, standard checkpoints)
+- MD checkpoints via the reserved `targets/md` path (see above)
+
+For multi-model comparisons (per-model accuracy + Wilson 95% CI + pairwise McNemar on matched
+samples), run `./run.sh --compare --manifest /path/to/manifest.json`.
 
 ```bash
-# Evaluate with vLLM
+# Evaluate with vLLM (fast batched decoding)
 ./run.sh --eval --model meta-llama/Llama-3.2-3B --dataset gsm8k --backend vllm
-
-# Evaluate using OpenAI GPT-4o
-./run.sh --eval --model gpt-4o --dataset mmlupro --backend api
 ```
+
+> **Note:** an OpenAI-API evaluation backend (`--backend api`) is not implemented yet;
+> the API backend exists only for *generation* (`--generate --backend api`).
 
 ## 🗂️ Dataset Management
 

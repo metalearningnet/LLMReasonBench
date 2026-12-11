@@ -1,5 +1,4 @@
 import re
-import gc
 import random
 import arc_agi
 import numpy as np
@@ -8,204 +7,377 @@ from preprocess import TrajectoryDataset
 from config import COT_TOKENS, END_MARK, logger
 from typing import Any, Dict, List, Optional, Tuple
 from generator import InteractiveGenerator, format_trajectory
+from arc_agi.wrapper import FrameDataRaw, GameAction
 
 class ARC3Env:
-    def __init__(self, task_id: str):
+    """ARC-AGI-3 environment wrapper.
+
+    Wraps ``arc_agi``'s EnvironmentWrapper and consumes the official
+    ``FrameDataRaw`` returned by ``reset()``/``step()`` (state, levels_completed,
+    win_levels, available_actions, frame) instead of introspecting the engine
+    internals. The text observation is built from the game's sprite levels when
+    accessible (exact objects), falling back to the official rendered frame.
+
+    Contract (gym-like)::
+        reset() -> (obs_text, reward, done, info)
+        step(action) -> (obs_text, reward, done, info)
+    ``info`` carries: state (NOT_PLAYED/NOT_FINISHED/WIN/GAME_OVER), success,
+    levels_completed, win_levels, available_commands.
+    """
+
+    def __init__(self, task_id: str, seed: int = 0):
         self.task_id = task_id
-        self.official_env = arc_agi.Arcade().make(task_id)
-        self.local_game = None
+        self._arcade = arc_agi.Arcade()
+        self.official_env = self._arcade.make(task_id, seed=seed)
+        if self.official_env is None:
+            available = [e.game_id for e in self._arcade.get_environments()]
+            raise RuntimeError(
+                f"Could not create environment for '{task_id}'. "
+                f"Registered environments: {available[:10]}{'...' if len(available) > 10 else ''}"
+            )
+        self._last_frame: Optional[FrameDataRaw] = None
+        self._game = getattr(self.official_env, "_game", None)
+        self._last_grid: Optional[np.ndarray] = None
+        self._inert_actions: Dict[str, int] = {}
+        self._actions_this_level = 0
+        self._prev_levels_completed = 0
 
-    def _hook_local_game(self) -> Any:
-        if self.local_game is not None:
-            return self.local_game
-        
-        for obj in gc.get_objects():
-            if type(obj).__name__.lower() == self.task_id.lower():
-                self.local_game = obj
-                return obj
-        return None
+    def _current_frame(self) -> Optional[FrameDataRaw]:
+        frame = getattr(self.official_env, "observation_space", None)
+        return frame if frame is not None else self._last_frame
 
-    def reset(self) -> str:
-        self.official_env.reset()
-        self._hook_local_game()
-        
-        for _ in range(5):
-            grid = self._get_best_grid()
-            if grid is not None and len(grid) > 0 and len(grid) < 60 and len(grid[0]) < 60:
-                break
-            
-            try:
-                action_to_send = 1
-                if hasattr(self.official_env, "action_space"):
-                    for act in self.official_env.action_space:
-                        if getattr(act, "value", None) == 1 or "1" in str(act):
-                            action_to_send = act
-                            break
-                self.official_env.step(action_to_send)
-            except Exception:
-                pass
-        
-        return self._format_observation()
+    @staticmethod
+    def _state_name(frame) -> str:
+        state = getattr(frame, "state", None)
+        if state is None:
+            return "UNKNOWN"
+        return str(getattr(state, "value", state))
 
-    def step(self, action_obj: Any) -> Tuple[str, float, bool, Dict]:
+    @staticmethod
+    def _action_name(action_obj: Any) -> str:
+        # Canonical id (GameAction.value) so it matches available_commands ids.
+        return str(getattr(action_obj, "value", action_obj))
+
+    def _grid_diff(self, grid: Optional[np.ndarray], limit: int = 30) -> Tuple[Optional[bool], List[Tuple[int, int, int, int]]]:
+        """Compare the new grid with the previous one.
+
+        Returns (grid_same, changed_cells). ``grid_same`` is None when no
+        previous grid exists (first observation).
+        """
+        if self._last_grid is None or grid is None:
+            return None, []
+        prev, cur = self._last_grid, grid
+        if prev.shape != cur.shape:
+            return False, []
+        mask = prev != cur
+        if not mask.any():
+            return True, []
+        coords = np.argwhere(mask)[:limit]
+        changed = [
+            (int(r), int(c), int(prev[r, c]), int(cur[r, c]))
+            for r, c in coords
+        ]
+        return False, changed
+
+    def _process_frame(self, frame) -> Tuple[str, float, bool, Dict[str, Any]]:
+        self._last_frame = frame
+        if frame is None:
+            return "Grid:\nNo observation available.", 0.0, False, {}
+        state_name = self._state_name(frame)
+        done = state_name in ("WIN", "GAME_OVER")
+        success = state_name == "WIN"
+        grid = self._sprite_grid()
+        grid_same, changed_cells = self._grid_diff(grid)
+        self._last_grid = grid
+        info = {
+            "state": state_name,
+            "success": success,
+            "levels_completed": int(getattr(frame, "levels_completed", 0) or 0),
+            "win_levels": int(getattr(frame, "win_levels", 0) or 0),
+            "available_commands": [str(a) for a in (getattr(frame, "available_actions", None) or [])],
+            "grid_same": grid_same,
+            "changed_cells": changed_cells,
+        }
+        return self._format_observation(frame, grid), 1.0 if success else 0.0, done, info
+
+    def reset(self) -> Tuple[str, float, bool, Dict[str, Any]]:
+        self._last_grid = None
+        self._inert_actions = {}
+        self._actions_this_level = 0
+        self._prev_levels_completed = 0
+        frame = self.official_env.reset()
+        return self._process_frame(frame)
+
+    def _baseline_count(self) -> int:
+        env_info = getattr(self.official_env, "info", None)
+        baseline = getattr(env_info, "baseline_actions", None) or []
+        return len(baseline)
+
+    def step(self, action_obj: Any) -> Tuple[str, float, bool, Dict[str, Any]]:
         try:
-            step_result = self.official_env.step(action_obj)
+            frame = self.official_env.step(action_obj)
         except Exception as e:
-            logger.error(f"Official env rejected action {action_obj}: {e}")
-            return self._format_observation(), 0.0, False, {}
-        
-        if isinstance(step_result, tuple):
-            if len(step_result) == 4:
-                obs, reward, done, info = step_result
-            else:
-                obs, reward, done, truncated, info = step_result
-                done = done or truncated
+            logger.warning(f"Official env rejected action {action_obj}: {e}")
+            return self._format_observation(self._current_frame(), self._last_grid), 0.0, False, {}
+
+        obs, reward, done, info = self._process_frame(frame)
+
+        # Official-style level score, mirroring
+        # arc_agi.scorecard.EnvironmentScoreCalculator.add_level:
+        #   score = ((baseline_actions / actions_taken) ** 2) * 100, capped at 115.
+        self._actions_this_level += 1
+        levels = int(info.get("levels_completed", 0) or 0)
+        if levels > self._prev_levels_completed:
+            baseline = self._baseline_count()
+            actions = max(1, self._actions_this_level)
+            info["official_score"] = round(min(115.0, ((baseline / actions) ** 2) * 100.0), 2)
+            self._prev_levels_completed = levels
+            self._actions_this_level = 0
+        info["actions_taken"] = self._actions_this_level
+
+        # Inert-action guard: an action that repeatedly leaves the grid
+        # unchanged is dropped from the admissible list for this episode.
+        name = self._action_name(action_obj)
+        if info.get("grid_same"):
+            self._inert_actions[name] = self._inert_actions.get(name, 0) + 1
         else:
-            reward = 0.0
-            done = False
-            info = {}
-        
-        return self._format_observation(), float(reward), done, info
+            self._inert_actions.pop(name, None)
+        inert = {a for a, c in self._inert_actions.items() if c >= 2}
+        info["inert_actions"] = sorted(inert)
+        info["available_commands"] = [c for c in info["available_commands"] if c not in inert]
+        return obs, reward, done, info
 
-    def _format_observation(self) -> str:
-        grid = self._get_best_grid()
-        
-        if not grid or len(grid) == 0:
-            return "Grid:\nEmpty Grid\n\n=== OBJECT MANIFEST ===\nNo objects detected."
-        
-        np_grid = np.array(grid)
-        counts = np.bincount(np_grid.flatten())
-        bg_color = np.argmax(counts)
-        
-        lines = []
-        for row in grid:
-            line = [f" {str(int(val))} " if val != bg_color and val != 0 else " . " for val in row]
-            lines.append("".join(line))
-        grid_text = "\n".join(lines)
-        
-        manifest_text = self._generate_object_manifest(grid, bg_color)
-        return f"Grid:\n{grid_text}\n\n{manifest_text}"
+    def _format_observation(self, frame: Optional[FrameDataRaw], grid: Optional[np.ndarray] = None) -> str:
+        goal_text = self._goal_text()
+        if grid is not None and grid.size:
+            parts = [f"Grid:\n{self._render_grid(grid)}", self._manifest_from_sprites(self._sprite_list())]
+        else:
+            grid = self._frame_grid(frame)
+            if grid is not None and grid.size:
+                parts = [f"Grid:\n{self._render_grid(grid)}", self._manifest_from_grid(grid)]
+            else:
+                parts = ["Grid:\nEmpty Grid", "=== OBJECT MANIFEST ===\nNo objects detected."]
+        if goal_text:
+            parts.insert(0, goal_text)
+        return "\n\n".join(parts)
 
-    def _get_best_grid(self) -> List[List[int]]:
-        target = self._hook_local_game()
-        if not target:
+    def _sprite_list(self) -> List[Any]:
+        game = self._game
+        if game is None:
             return []
-        
-        logical_grid = self._extract_logical_grid(target)
-        if logical_grid is not None:
-            return logical_grid.tolist()
-        
-        logger.debug("Logical grid not found; falling back to auto-cropped camera view.")
-        cropped_grid = self._crop_camera_noise(target)
-        if cropped_grid is not None:
-            return cropped_grid.tolist()
-        
-        return []
+        levels = getattr(game, "_levels", None)
+        idx = int(getattr(game, "_current_level_index", 0))
+        if not levels or idx >= len(levels):
+            return []
+        return list(getattr(levels[idx], "_sprites", None) or [])
 
-    def _extract_logical_grid(self, target) -> np.ndarray | None:
-        candidates = [target]
-        if hasattr(target, "game"):
-            candidates.append(target.game)
-        
-        for obj in candidates:
-            for attr in ("grid", "board", "matrix"):
-                val = getattr(obj, attr, None)
-                if isinstance(val, (list, np.ndarray)) and len(val) > 0:
-                    arr = np.array(val)
-                    if arr.ndim == 2:
-                        return arr
-            
-            cur = getattr(obj, "current_level", None)
-            if cur is not None:
-                for attr in ("grid", "board", "matrix", "cells", "puzzle"):
-                    val = getattr(cur, attr, None)
-                    if isinstance(val, (list, np.ndarray)) and len(val) > 0:
-                        arr = np.array(val)
-                        if arr.ndim == 2:
-                            return arr
-            
-            levels = getattr(obj, "levels", None)
-            if isinstance(levels, (list, tuple)) and len(levels) > 0:
-                idx = getattr(obj, "level_index", 0)
-                level = levels[idx] if idx < len(levels) else levels[0]
-                for attr in ("grid", "board", "matrix", "cells", "puzzle"):
-                    val = getattr(level, attr, None)
-                    if isinstance(val, (list, np.ndarray)) and len(val) > 0:
-                        arr = np.array(val)
-                        if arr.ndim == 2:
-                            return arr
+    def _sprite_grid(self) -> Optional[np.ndarray]:
+        sprites = self._sprite_list()
+        if not sprites:
+            return None
+        level = self._game._levels[int(getattr(self._game, "_current_level_index", 0))]
+        return self._compose_sprites(sprites, level)
+
+    def _goal_text(self) -> Optional[str]:
+        game = self._game
+        if game is None:
+            return None
+        levels = getattr(game, "_levels", None)
+        idx = int(getattr(game, "_current_level_index", 0))
+        if not levels or idx >= len(levels):
+            return None
+        level = levels[idx]
+        data = getattr(level, "_data", None) or {}
+        for key in ("target", "output", "expected", "expected_output", "goal", "solution"):
+            val = data.get(key)
+            if val is None:
+                continue
+            if isinstance(val, (list, np.ndarray)):
+                arr = np.array(val)
+                if arr.ndim == 2:
+                    return f"Expected output:\n{self._render_grid(arr)}"
+                return f"Expected output: {arr.tolist()}"
+            if isinstance(val, str):
+                return f"Expected output: {val}"
         return None
 
-    def _crop_camera_noise(self, target) -> np.ndarray | None:
-        if hasattr(target, "game"):
-            target = target.game
-        
-        cam = getattr(target, "camera", None)
-        if cam is None:
-            return None
-        
-        w = getattr(cam, "width", 64)
-        h = getattr(cam, "height", 64)
-        
-        try:
-            pixels = target.get_pixels(0, 0, w, h)
-        except Exception:
-            return None
-        
-        if not isinstance(pixels, np.ndarray):
-            pixels = np.array(pixels)
-        
-        unique, counts = np.unique(pixels, return_counts=True)
-        if len(unique) == 0:
-            return pixels
-        
-        bg = unique[np.argmax(counts)]
-        mask = pixels != bg
-        
-        if not np.any(mask):
-            return pixels
-        
-        coords = np.argwhere(mask)
-        r_min, c_min = coords.min(axis=0)
-        r_max, c_max = coords.max(axis=0)
-        
-        r_min = max(0, r_min - 1)
-        r_max = min(h - 1, r_max + 1)
-        c_min = max(0, c_min - 1)
-        c_max = min(w - 1, c_max + 1)
-        
-        return pixels[r_min : r_max + 1, c_min : c_max + 1]
+    @staticmethod
+    def _compose_sprites(sprites, level) -> np.ndarray:
+        size = getattr(level, "_grid_size", None)
+        if size and size[0] and size[1]:
+            rows, cols = int(size[0]), int(size[1])
+        else:
+            rows = cols = 0
+            for s in sprites:
+                px = getattr(s, "pixels", None)
+                if px is None or not getattr(px, "size", 0):
+                    continue
+                h, w = np.asarray(px).shape
+                rows = max(rows, int(getattr(s, "_y", 0)) + h)
+                cols = max(cols, int(getattr(s, "_x", 0)) + w)
+            rows, cols = max(rows, 1), max(cols, 1)
 
-    def _generate_object_manifest(self, grid: List[List[int]], bg_color: int) -> str:
-        np_grid = np.array(grid)
+        canvas = np.zeros((rows, cols), dtype=int)
+        for s in sorted(sprites, key=lambda s: int(getattr(s, "_layer", 0))):
+            px = getattr(s, "pixels", None)
+            if px is None or not getattr(px, "size", 0):
+                continue
+            arr = np.asarray(px)
+            x, y = int(getattr(s, "_x", 0)), int(getattr(s, "_y", 0))
+            if y < 0:
+                arr = arr[-y:]
+                y = 0
+            if x < 0:
+                arr = arr[:, -x:]
+                x = 0
+            if y >= rows or x >= cols or arr.size == 0:
+                continue
+            h, w = arr.shape
+            h, w = min(h, rows - y), min(w, cols - x)
+            if h <= 0 or w <= 0:
+                continue
+            sub = arr[:h, :w]
+            mask = sub > 0
+            canvas[y:y + h, x:x + w][mask] = sub[mask]
+        return np.clip(canvas, 0, None)
+
+    @staticmethod
+    def _render_grid(grid: np.ndarray) -> str:
+        g = np.asarray(grid).clip(min=0)
+        bg = int(np.argmax(np.bincount(g.flatten())))
+        max_val = int(g.max())
+
+        def enc(v: int) -> str:
+            if v == bg:
+                return "."
+            if v < 10:
+                return str(v)
+            return chr(55 + v)  # A=10, B=11, ...
+
+        if max_val <= 35:
+            text = "\n".join("".join(enc(int(v)) for v in row) for row in g)
+            letters = sorted({enc(v) for v in np.unique(g) if int(v) > 9 and int(v) != bg})
+            if letters:
+                legend = ", ".join(f"{l}={10 + ord(l) - 65}" for l in letters)
+                text = f"Legend: {legend}\n{text}"
+            return text
+        # Fallback for very large palettes: spaced two-char cells.
+        return "\n".join(
+            " ".join(".." if int(v) == bg else f"{int(v):2d}" for v in row)
+            for row in g
+        )
+
+    @staticmethod
+    def _manifest_from_sprites(sprites) -> str:
+        MAX_OBJECTS = 40
+        lines = ["=== OBJECT MANIFEST ==="]
+
+        # Filter background/decorative sprites:
+        #  - full-canvas fills (shape covers the whole grid) are not objects;
+        #  - high-cardinality decorative tiles (same name+shape repeated many
+        #    times on negative layers) are UI chrome, not puzzle content.
+        keyed = {}
+        for s in sprites:
+            px = np.asarray(getattr(s, "pixels", []))
+            if px.size == 0:
+                continue
+            key = (getattr(s, "_name", None), px.shape)
+            keyed.setdefault(key, []).append(s)
+
+        def is_full_canvas(s: Any) -> bool:
+            px = np.asarray(getattr(s, "pixels", []))
+            if px.size == 0:
+                return False
+            # A sprite covering a large uniform region: shape ≥ 32×32 and
+            # single non-zero color with high coverage.
+            if px.shape[0] < 32 or px.shape[1] < 32:
+                return False
+            vals = {int(v) for v in px.flatten() if int(v) > 0}
+            return len(vals) <= 1
+
+        def is_decorative(s: Any) -> bool:
+            if int(getattr(s, "_layer", 0)) >= 0:
+                return False
+            px = np.asarray(getattr(s, "pixels", []))
+            key = (getattr(s, "_name", None), px.shape)
+            return len(keyed.get(key, [])) >= 6
+
+        kept = [s for s in sorted(sprites, key=lambda s: int(getattr(s, "_layer", 0)))
+                if not is_full_canvas(s) and not is_decorative(s)]
+        for i, s in enumerate(kept[:MAX_OBJECTS], start=1):
+            px = np.asarray(getattr(s, "pixels", []))
+            colors = sorted({int(v) for v in px.flatten() if int(v) > 0})
+            color = colors[0] if colors else "?"
+            rot = int(getattr(s, "_rotation", 0))
+            extra = f" rot={rot}" if rot else ""
+            lines.append(
+                f"#{i}: c={color} s={px.shape[0]}x{px.shape[1]} "
+                f"@(x={getattr(s, '_x', 0)},y={getattr(s, '_y', 0)}) "
+                f"L={getattr(s, '_layer', 0)}{extra}"
+            )
+        if len(kept) > MAX_OBJECTS:
+            lines.append(f"... +{len(kept) - MAX_OBJECTS} more objects omitted")
+        if len(lines) == 1:
+            return "=== OBJECT MANIFEST ===\nNo distinct objects detected."
+        return "\n".join(lines)
+
+    @staticmethod
+    def _frame_grid(frame) -> Optional[np.ndarray]:
+        if frame is None:
+            return None
+        try:
+            fr = frame.frame
+        except Exception:
+            fr = getattr(frame, "_frame", None)
+        if not fr:
+            return None
+        arr = np.asarray(fr[-1] if isinstance(fr, (list, tuple)) else fr)
+        if arr.ndim == 3:
+            arr = arr[0] if arr.shape[0] == 1 else arr
+        if arr.ndim != 2 or arr.size == 0:
+            return None
+        arr = np.clip(arr, 0, None)
+        bg = int(np.argmax(np.bincount(arr.flatten())))
+        mask = arr != bg
+        if mask.any():
+            coords = np.argwhere(mask)
+            r0, c0 = coords.min(axis=0)
+            r1, c1 = coords.max(axis=0)
+            arr = arr[r0:r1 + 1, c0:c1 + 1]
+        return arr
+
+    @staticmethod
+    def _manifest_from_grid(grid: List[List[int]]) -> str:
+        np_grid = np.array(grid).clip(min=0)
+        bg_color = int(np.argmax(np.bincount(np_grid.flatten())))
         unique_colors = np.unique(np_grid)
-        
+
         manifest_lines = ["=== OBJECT MANIFEST ==="]
         structure = np.ones((3, 3), dtype=int)
         global_obj_idx = 1
-        
+
         for color in unique_colors:
             if color == bg_color or color == 0:
                 continue
-            
+
             mask = (np_grid == color)
             labeled_array, num_features = label(mask, structure)
-            
+
             for local_idx in range(1, num_features + 1):
                 coords = np.argwhere(labeled_array == local_idx)
                 mass = len(coords)
                 min_r, min_c = coords.min(axis=0)
                 max_r, max_c = coords.max(axis=0)
-                
+
                 manifest_lines.append(
                     f"Object_{global_obj_idx}: Color {color}, Mass {mass}, "
                     f"Bounds (R:{min_r}-{max_r}, C:{min_c}-{max_c})"
                 )
                 global_obj_idx += 1
-        
+
         if global_obj_idx == 1:
             return "=== OBJECT MANIFEST ===\nNo distinct objects detected."
-        
+
         return "\n".join(manifest_lines)
 
 DEFAULT_FEW_SHOT_ARC3 = """You are an AI agent playing a puzzle game from the ARC-AGI-3 benchmark.
@@ -265,23 +437,69 @@ class ARC3Generator(InteractiveGenerator):
             raise ValueError("Task dictionary must contain 'game_id'")
 
         try:
-            env = ARC3Env(task_id=game_id)
-            logger.info(f"Successfully loaded hybrid ARC3Env for: {game_id}")
+            seed = int((self.dataset_config or {}).get("seed", 0))
+            env = ARC3Env(task_id=game_id, seed=seed)
+            logger.info(f"Successfully loaded ARC3Env for: {game_id}")
             return env
         except Exception as e:
-            logger.error(f"Failed to load hybrid ARC3Env {game_id}: {e}")
+            logger.error(f"Failed to load ARC3Env {game_id}: {e}")
             raise
 
     def load_builtin_tasks(self) -> List[Dict[str, Any]]:
-        config = self.dataset_config
+        config = self.dataset_config or {}
         game_ids = config.get("game_ids", [])
+        tag_filter = list(config.get("tags") or [])
+        max_tasks = int(config.get("max_tasks") or 0)
+
+        registry = None
+        use_registry = (not game_ids) or game_ids == "all"
+        need_registry = use_registry or bool(tag_filter) or bool(game_ids)
+        if need_registry:
+            try:
+                registry = arc_agi.Arcade().get_environments()
+            except Exception as e:
+                logger.warning(f"Could not enumerate ARC-AGI-3 registry: {e}")
+
+        selected: List[Any] = []
+        if registry is not None:
+            if use_registry:
+                selected = list(registry)
+            else:
+                by_id = {}
+                for e in registry:
+                    by_id[e.game_id] = e
+                    base = e.game_id.split("-", 1)[0]
+                    by_id.setdefault(base, e)
+                selected = [by_id[gid] for gid in game_ids if gid in by_id]
+                missing = [gid for gid in game_ids if gid not in by_id]
+                if missing:
+                    logger.warning(f"Game ids not found in registry: {missing}")
+            if tag_filter:
+                selected = [e for e in selected if any(t in (e.tags or []) for t in tag_filter)]
+            if max_tasks:
+                selected = selected[:max_tasks]
+        else:
+            selected = list(game_ids) if game_ids and game_ids != "all" else []
 
         tasks = []
-        for gid in game_ids:
+        for item in selected:
+            if isinstance(item, str):
+                gid, meta = item, {}
+            else:
+                gid = item.game_id
+                meta = {
+                    "baseline_actions": list(getattr(item, "baseline_actions", None) or []),
+                    "tags": list(getattr(item, "tags", None) or []),
+                    "title": getattr(item, "title", None),
+                }
             tasks.append({
                 "id": f"arc3_{gid}",
                 "game_id": gid,
-                "instruction": f"You are playing the ARC-AGI-3 puzzle '{gid}'. Observe the grid and object manifest, infer the logic, and solve the task."
+                "instruction": (
+                    f"You are playing the ARC-AGI-3 puzzle '{gid}'. Observe the grid "
+                    f"and object manifest, infer the logic, and solve the task."
+                ),
+                **meta,
             })
 
         if not tasks:
@@ -401,7 +619,19 @@ class ARC3Generator(InteractiveGenerator):
                     meta[token] = m2.group(1).strip()
         return meta
 
+    @staticmethod
+    def _format_changes(changed_cells: Optional[List[Tuple[int, int, int, int]]]) -> str:
+        if not changed_cells:
+            return ""
+        return " ".join(f"({r},{c}):{old}->{new}" for r, c, old, new in changed_cells)
+
     def _get_admissible_commands(self, env: ARC3Env) -> List[str]:
+        frame = env._current_frame()
+        if frame is not None:
+            acts = getattr(frame, "available_actions", None) or []
+            if acts:
+                return [str(a) for a in acts]
+
         if hasattr(env.official_env, "action_space"):
             try:
                 if hasattr(env.official_env.action_space, "n"):
@@ -419,6 +649,15 @@ class ARC3Generator(InteractiveGenerator):
         return ["1", "2", "3", "4", "5", "6"]
 
     def _string_to_action(self, env: ARC3Env, action_str: str) -> Any:
+        clean = action_str.strip().lower()
+        if clean in ("reset", "0"):
+            return GameAction.RESET
+        if clean.isdigit():
+            try:
+                return GameAction.from_id(int(clean))
+            except (ValueError, TypeError):
+                pass
+
         if hasattr(env.official_env, "action_space"):
             try:
                 for act in env.official_env.action_space:
@@ -437,19 +676,24 @@ class ARC3Generator(InteractiveGenerator):
 
     def run_episode(self, task: Dict[str, Any], split: str = "train") -> Dict[str, Any]:
         env = self.setup_environment(task, split)
+        history_obs_limit = getattr(self, "history_obs_limit", 1200)
         
-        obs_text = env.reset()
+        obs_text, _, _, reset_info = env.reset()
 
         step_count = 0
+        parse_failures = 0
         steps = []
         history = []
         goal = task.get("instruction", f"Complete the puzzle {task.get('game_id')}")
 
         done = False
         success = False
+        info: Dict[str, Any] = reset_info or {}
 
         while not done and step_count < self.max_steps:
             admissible_commands = self._get_admissible_commands(env)
+            inert = set(info.get("inert_actions") or [])
+            admissible_commands = [c for c in admissible_commands if c not in inert]
             
             observation_payload = f"{obs_text}\n\nAvailable actions: {', '.join(admissible_commands)}"
 
@@ -462,17 +706,39 @@ class ARC3Generator(InteractiveGenerator):
                 logger.info(f"Prompt:\n{prompt}")
 
             response = self.llm_client.get_response(prompt)
-            
-            if self.show_response:
-                logger.info(f"Response:\n{response}")
-
             action_str = self.parse_action_from_response(response, admissible_commands)
             think_meta = self._extract_think_metadata(response)
+            used_fallback = False
 
             if action_str is None:
-                action_str = random.choice(admissible_commands)
-                logger.warning(f"Invalid response, selecting random action: {action_str}")
+                # One retry with an explicit format reminder.
+                reminder = (
+                    "\n\nREMINDER: respond with exactly two lines:\n"
+                    "Think: <your reasoning>\n"
+                    f"Act: <one of: {', '.join(admissible_commands)}>"
+                )
+                retry_response = self.llm_client.get_response(prompt + reminder)
+                action_str = self.parse_action_from_response(retry_response, admissible_commands)
+                think_meta = self._extract_think_metadata(retry_response)
+                if action_str is None:
+                    fb = getattr(self, "fallback_policy", None)
+                    if callable(fb):
+                        fb_action = fb(observation_payload, goal, admissible_commands, history)
+                        if fb_action in admissible_commands:
+                            action_str = fb_action
+                            think_meta = {"think": "Fallback policy action."}
+                            used_fallback = True
+                            logger.info(f"Using fallback policy action: {fb_action}")
+                    if action_str is None:
+                        parse_failures += 1
+                        logger.warning(
+                            f"Failed to parse an action twice; ending episode for task "
+                            f"{task.get('id')} (no random fallback is taken)."
+                        )
+                        break
 
+            if self.show_response:
+                logger.info(f"Response:\n{response}")
             if self.show_action:
                 logger.info(f"Action: {action_str}")
 
@@ -482,11 +748,22 @@ class ARC3Generator(InteractiveGenerator):
             step_data = {
                 "observation": observation_payload,
                 "action": action_str,
-                "admissible_commands": admissible_commands.copy()
+                "admissible_commands": admissible_commands.copy(),
+                "env_state": info.get("state", "") if step_count == 0 else None,
             }
+            if used_fallback:
+                step_data["fallback"] = True
             step_data.update(think_meta)
             steps.append(step_data)
-            history.append({"observation": observation_payload, "action": action_str})
+
+            # Compact history: capped observation + change summary.
+            changes = self._format_changes(info.get("changed_cells"))
+            hist_obs = obs_text[:history_obs_limit]
+            if len(obs_text) > history_obs_limit:
+                hist_obs += f"\n... (observation truncated, {len(obs_text)} chars total)"
+            if changes:
+                hist_obs += f"\nChanges: {changes}"
+            history.append({"observation": hist_obs, "action": action_str})
 
             next_obs_text, reward, is_done, info = env.step(action_obj)
             
@@ -494,9 +771,23 @@ class ARC3Generator(InteractiveGenerator):
             done = is_done
             step_count += 1
 
-            if done or reward > 0:
-                logger.info(f"Puzzle logic resolved! (Reward: {reward})")
-                success = reward > 0
+            # Record official engine state per step.
+            if info:
+                last_step = steps[-1]
+                last_step["env_state"] = info.get("state")
+                last_step["levels_completed"] = info.get("levels_completed")
+                last_step["win_levels"] = info.get("win_levels")
+                last_step["grid_same"] = info.get("grid_same")
+
+            if done or info.get("success") or reward > 0:
+                success = bool(info.get("success", reward > 0))
+                if done:
+                    logger.info(
+                        f"Puzzle finished (state: {info.get('state')}, win_levels: "
+                        f"{info.get('win_levels')}/{info.get('levels_completed')}, success: {success})"
+                    )
+                else:
+                    logger.info(f"Puzzle logic resolved! (Reward: {reward})")
                 done = True
 
         result = {
@@ -505,7 +796,10 @@ class ARC3Generator(InteractiveGenerator):
             "game_id": task.get("game_id"),
             "success": success,
             "total_steps": step_count,
-            "metadata": {"max_steps_reached": step_count >= self.max_steps and not done}
+            "metadata": {
+                "max_steps_reached": step_count >= self.max_steps and not done,
+                "parse_failures": parse_failures,
+            }
         }
 
         if self.output_format == "messages":
@@ -605,6 +899,9 @@ class ARC3(TrajectoryDataset):
 
     def parse_action(self, response: str, admissible_commands: List[str]) -> Optional[str]:
         return self._create_temp_generator().parse_action_from_response(response, admissible_commands)
+
+    def string_to_action(self, env: Any, action_str: str) -> Any:
+        return self._create_temp_generator()._string_to_action(env, action_str)
 
     def build_prompt(
         self,

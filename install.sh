@@ -373,7 +373,7 @@ install_packages() {
         threadpoolctl tokenizers toml tornado tqdm traitlets
         triton typing_extensions tzdata urllib3 wandb
         watchdog wcwidth Werkzeug xxhash yarl zipp trl
-        alfworld h5py arc-agi
+        alfworld h5py arc-agi==0.9.10 arcengine==0.9.3
     )
 
     log_info "Installing Python packages..."
