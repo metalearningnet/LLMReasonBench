@@ -36,8 +36,12 @@ PROJECT_ROOT = Path(__file__).parent.parent
 CONF_DIR = PROJECT_ROOT / "conf"
 
 sys.path.append(str(CONF_DIR))
-from tokens import COT_TOKENS, END_MARK as END_MARK
+from tokens import COT_TOKENS, END_MARK as END_MARK, PLANNING_NUM_TOKENS
 COT_TOKEN_NAMES = list(COT_TOKENS.keys())
+PLANNING_TOKEN_LIST = [f"<plan_{i}>" for i in range(PLANNING_NUM_TOKENS)]
+# Prefixed to every input when parameter_efficient_mode == 'lora-cog-plan'.
+# Set by train.create_cot_tokens (shared by the eval path) before datasets are built.
+planning_prefix = ""
 
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
 DEFAULT_CHECKPOINT_DIR = DEFAULT_OUTPUT_DIR / "checkpoint"

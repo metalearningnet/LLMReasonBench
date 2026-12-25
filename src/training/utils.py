@@ -78,7 +78,7 @@ def create_rl_trainer(config):
             "task_type": TaskType.CAUSAL_LM
         }
 
-        if "cog-tuned" in peft_mode:
+        if "cog-tuned" in peft_mode or "cog-plan" in peft_mode or "prompt-tuning" in peft_mode:
             peft_kwargs["modules_to_save"] = ["embed_tokens", "lm_head"]
             logger.info("Configured LoRA to tune cognitive tokens (modules_to_save applied)")
         elif "cog-frozen" in peft_mode:

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from abc import ABC, abstractmethod
 from torch.utils.data import Dataset
 from typing import Optional, List, Dict, Any, Tuple, Set
+import config
 from config import DEFAULT_DATA_DIR, LOG_PRED, INVALID_ANS, logger
 
 class AnswerNormalizer(ABC):
@@ -591,7 +592,7 @@ class BaseData(Dataset, ABC):
         if options:
             question = self._format_question_with_options(question, options)
         
-        input_text = f"{instruction}\n\n{question}\n\n"
+        input_text = f"{config.planning_prefix}{instruction}\n\n{question}\n\n"
         logger.debug(f"Prepared input text ({len(input_text)} chars)")
         return input_text
     

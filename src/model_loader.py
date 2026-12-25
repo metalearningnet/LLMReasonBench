@@ -368,10 +368,10 @@ class CausalLM(AutoModelForCausalLM):
         initialize_tokens: Optional[torch.Tensor] = None,
         **kwargs
     ) -> 'CausalLM':
-        if parameter_efficient_mode not in ["none", "lora", "lora-cog-frozen", "lora-cog-tuned"]:
+        if parameter_efficient_mode not in ["none", "lora", "lora-cog-frozen", "lora-cog-tuned", "lora-cog-plan", "cog-prompt-tuning"]:
             error_msg = (
                 f"Invalid parameter_efficient_mode: {parameter_efficient_mode}. "
-                "Valid options: none, lora, lora-cog-frozen, lora-cog-tuned"
+                "Valid options: none, lora, lora-cog-frozen, lora-cog-tuned, lora-cog-plan, cog-prompt-tuning"
             )
             logger.error(error_msg)
             raise ValueError(error_msg)

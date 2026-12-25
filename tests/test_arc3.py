@@ -111,7 +111,7 @@ if not _HAS_SCIPY:
     sys.modules["scipy"] = _scipy
     sys.modules["scipy.ndimage"] = _ndimage
 
-from dataset.arc3 import ARC3Env, ARC3Generator, ARC3  # noqa: E402
+from dataset.arc3 import ARC3Env, ARC3Generator  # noqa: E402
 
 
 def sprite(name, color, h, w, x, y, layer, tags=None):

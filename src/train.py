@@ -18,7 +18,8 @@ from fixed_length_dataset import make_fixed_length_data_module
 from transformers.utils import logging as transformers_logging
 from peft import LoraConfig, TaskType, prepare_model_for_kbit_training
 from config import (
-    COT_TOKEN_NAMES, END_MARK, DEFAULT_TRAIN_OUTPUT_DIR, DEFAULT_CHECKPOINT_DIR,
+    COT_TOKEN_NAMES, END_MARK, PLANNING_TOKEN_LIST,
+    DEFAULT_TRAIN_OUTPUT_DIR, DEFAULT_CHECKPOINT_DIR,
     load_config, load_datasets_config, update_dataclass_from_config,
     setup_directories, logger, dataset_names
 )
@@ -49,7 +50,7 @@ class ModelArguments:
     hf_hub_token: Optional[str] = field(default="none")
     parameter_efficient_mode: Optional[str] = field(
         default="none",
-        metadata={"choices": ["none", "lora", "lora-cog-frozen", "lora-cog-tuned"]}
+        metadata={"choices": ["none", "lora", "lora-cog-frozen", "lora-cog-tuned", "lora-cog-plan", "cog-prompt-tuning"]}
     )
     use_calculator: Optional[bool] = field(default=False)
     lora_module: Optional[str] = field(default="mlp")
@@ -177,28 +178,37 @@ def create_cot_tokens(
     config: dict,
     tokenizer: transformers.PreTrainedTokenizer
 ) -> List[int]:
-    # CoT delimiters are only added when the PEFT mode explicitly requests
-    # cognitive-token tuning/freezing ('lora-cog-tuned' / 'lora-cog-frozen').
-    if 'cog' not in config['common']['parameter_efficient_mode']:
+    # Cognitive tokens are only added when the PEFT mode explicitly requests them:
+    #   'lora-cog-tuned' / 'lora-cog-frozen' -> <memory>/<reason> delimiters (MEM&REA)
+    #   'lora-cog-plan'                      -> <plan_i> prefix tokens (PLANNING)
+    mode = config['common']['parameter_efficient_mode']
+    if 'cog' not in mode:
         return []
-    
-    logger.info(f"Defining CoT tokens: {COT_TOKEN_LIST}")
-    
-    before_size = len(tokenizer)
-    logger.info(f"Tokenizer vocabulary before adding CoT tokens: {before_size}")
 
-    num_new = tokenizer.add_tokens(COT_TOKEN_LIST)
-    cot_token_ids = tokenizer.convert_tokens_to_ids(COT_TOKEN_LIST)
+    if 'cog-plan' in mode:
+        tokens = PLANNING_TOKEN_LIST
+        import config as config_module
+        config_module.planning_prefix = "".join(tokens)
+        logger.info(f"Defining planning tokens: {tokens}")
+    else:
+        tokens = COT_TOKEN_LIST
+        logger.info(f"Defining CoT tokens: {tokens}")
+
+    before_size = len(tokenizer)
+    logger.info(f"Tokenizer vocabulary before adding tokens: {before_size}")
+
+    num_new = tokenizer.add_tokens(tokens)
+    token_ids = tokenizer.convert_tokens_to_ids(tokens)
 
     after_size = len(tokenizer)
-    logger.info(f"Tokenizer vocabulary after adding CoT tokens: {after_size}")
+    logger.info(f"Tokenizer vocabulary after adding tokens: {after_size}")
     logger.debug(f"Added {num_new} new token(s) to tokenizer")
-    
-    for token in COT_TOKEN_LIST:
+
+    for token in tokens:
         token_id = tokenizer.convert_tokens_to_ids(token)
         logger.debug(f"Token '{token}' -> ID {token_id}")
-    
-    return cot_token_ids
+
+    return token_ids
 
 def get_data_class(dataset_name: str):
     if dataset_name not in DATASET_MAP:
@@ -210,7 +220,7 @@ def get_data_class(dataset_name: str):
     return DATASET_MAP[dataset_name]
 
 def create_peft_config(model_args: ModelArguments, model_name: str) -> Optional[LoraConfig]:
-    if 'lora' not in model_args.parameter_efficient_mode:
+    if 'lora' not in model_args.parameter_efficient_mode and 'prompt-tuning' not in model_args.parameter_efficient_mode:
         logger.debug("No LoRA configuration needed")
         return None
     
@@ -238,6 +248,11 @@ def create_peft_config(model_args: ModelArguments, model_name: str) -> Optional[
             target_modules = ["q_proj", "v_proj"]
     
     logger.info(f"LoRA target modules: {target_modules}")
+    if 'prompt-tuning' in model_args.parameter_efficient_mode:
+        logger.info(
+            "prompt-tuning mode (MEM&REA): tuning new-token embeddings; "
+            "keep --lora-r minimal (e.g. 1) to approximate LoRA-free prompt tuning."
+        )
     logger.info(f"LoRA configuration: r={model_args.lora_r}, alpha={model_args.lora_alpha}, dropout={model_args.lora_dropout}")
     
     modules_to_save = ["embed_tokens", "lm_head", "wte", "wpe"]
@@ -613,7 +628,7 @@ def train():
 
     try:
         peft_mode = model_args.parameter_efficient_mode
-        if 'lora' in model_args.parameter_efficient_mode:
+        if 'lora' in model_args.parameter_efficient_mode or 'prompt-tuning' in model_args.parameter_efficient_mode:
             peft_config = create_peft_config(model_args, model_args.model)
             add_tokens = 'cog' in peft_mode
             model = PeftModelForCausalLMWrapper(model, peft_config, add_tokens=add_tokens)
@@ -623,13 +638,13 @@ def train():
                 param.requires_grad = False
             logger.info("LoRA is not enabled; froze all base model parameters")
 
-        if 'cog-tuned' in peft_mode:
+        if 'cog-tuned' in peft_mode or 'cog-plan' in peft_mode or 'prompt-tuning' in peft_mode:
             enable_cog_tuning(model)
             logger.info("Applied cognitive token tuning")
         elif 'cog-frozen' in peft_mode:
             logger.info("Cognitive token tuning disabled")
         elif 'cog' in peft_mode:
-            logger.error(f"Invalid peft mode: '{peft_mode}'. Must specify 'cog-tuned' or 'cog-frozen'.")
+            logger.error(f"Invalid peft mode: '{peft_mode}'. Must specify 'cog-tuned', 'cog-frozen', or 'cog-plan'.")
             return
     except Exception as e:
         logger.error(f"Failed to apply PEFT: {e}", exc_info=True)

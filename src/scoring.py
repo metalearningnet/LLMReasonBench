@@ -4,9 +4,8 @@ are computed identically.
 """
 
 import re
-from typing import List, Optional
 
-from config import COT_TOKEN_NAMES, logger
+from config import COT_TOKEN_NAMES
 
 
 def general_cleaning(text: str) -> str:

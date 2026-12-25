@@ -107,6 +107,39 @@ aime25:
     answer: "answer"
   clean_latex: true
 
+aime23:
+  source: "MathArena/aime_2023_I"
+  split_mapping:
+    train: "train"
+    test: "train"
+  answer_type: "numeric"
+  field_mapping:
+    question: "problem"
+    answer: "answer"
+  clean_latex: true
+
+amc23:
+  source: "math-ai/amc23"
+  split_mapping:
+    train: "test"
+    test: "test"
+  answer_type: "numeric"
+  field_mapping:
+    question: "question"
+    answer: "answer"
+  clean_latex: true
+
+math500:
+  source: "HuggingFaceH4/MATH-500"
+  split_mapping:
+    train: "test"
+    test: "test"
+  answer_type: "numeric"
+  field_mapping:
+    question: "problem"
+    answer: "answer"
+  clean_latex: true
+
 alfworld:
   name: "ALFWorld"
   answer_type: "action_sequence"

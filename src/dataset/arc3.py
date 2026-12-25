@@ -1,5 +1,4 @@
 import re
-import random
 import arc_agi
 import numpy as np
 from scipy.ndimage import label
