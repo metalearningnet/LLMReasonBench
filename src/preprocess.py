@@ -563,8 +563,13 @@ class BaseData(Dataset, ABC):
         cot_steps = [step.strip() for step in cot_steps if step and step.strip()]
         
         if not cot_steps:
-            cot_steps = [self._get_default_cot_prompt()]
-            logger.debug("Generated default CoT steps")
+            reasoning = self._extract_reasoning_from_answer(raw_answer)
+            if reasoning:
+                cot_steps = [reasoning]
+                logger.debug("Extracted reasoning from answer as CoT steps")
+            else:
+                cot_steps = [self._get_default_cot_prompt()]
+                logger.debug("Generated default CoT steps")
         
         logger.debug(f"Parsed with {len(cot_steps)} CoT steps, answer: {answer}")
         return self._instruction, question, cot_steps, answer
@@ -586,6 +591,25 @@ class BaseData(Dataset, ABC):
             return "Let me solve this math problem step by step."
         else:
             return "Let me think through this question step by step."
+
+    def _extract_reasoning_from_answer(self, raw_answer: str) -> Optional[str]:
+        """Extract the human-readable reasoning from a gsm8k-style answer.
+
+        gsm8k answers look like ``"<reasoning>\\n#### <final answer>"``. Return the
+        reasoning (the part before ``####``) with the ``<<expr=result>>`` calculator
+        annotations replaced by their results, or ``None`` if there is no such
+        structure. This preserves the reasoning that ``parse_q_a`` would otherwise
+        discard when it normalizes the answer to the final number only.
+        """
+        raw_answer = raw_answer.strip()
+        if "####" not in raw_answer:
+            return None
+        reasoning = raw_answer.split("####")[0].strip()
+        if not reasoning:
+            return None
+        reasoning = re.sub(r'<<[^>]*>>', '', reasoning)
+        reasoning = "\n".join(line.strip() for line in reasoning.splitlines() if line.strip())
+        return reasoning or None
     
     def _prepare_input(self, instruction: str, question: str, example: Dict[str, Any]) -> str:
         options = example.get("options") or example.get("choices")
