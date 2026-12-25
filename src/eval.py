@@ -1901,6 +1901,11 @@ def evaluate() -> float:
     model_args = update_dataclass_from_config(model_args, config, ['common', 'eval'])
     data_args = update_dataclass_from_config(data_args, config, ['common', 'eval'])
 
+    # Propagate the CLI parameter_efficient_mode into the config so that
+    # create_cot_tokens (which reads config['common']) adds the correct tokens.
+    if model_args.parameter_efficient_mode and model_args.parameter_efficient_mode != "none":
+        config.setdefault('common', {})['parameter_efficient_mode'] = model_args.parameter_efficient_mode
+
     if not data_args.batch_size:
         data_args.batch_size = config['common']['batch_size']
 
@@ -1959,7 +1964,9 @@ def evaluate() -> float:
                     logger.info(f"Created {len(cot_tokens)} CoT delimiters")
                 from transformers import AutoConfig
                 orig_config = AutoConfig.from_pretrained(model_name)
-                orig_vocab_size = orig_config.vocab_size
+                orig_vocab_size = getattr(orig_config, "vocab_size", None)
+                if orig_vocab_size is None:
+                    orig_vocab_size = len(tokenizer) - len(cot_tokens)
                 num_new_tokens = max(len(cot_tokens), len(tokenizer) - orig_vocab_size)
                 logger.info(f"Model base vocab size: {orig_vocab_size}, tokenizer final size: {len(tokenizer)} -> need {num_new_tokens} new tokens")
             except Exception as e:
@@ -1975,7 +1982,9 @@ def evaluate() -> float:
                     logger.info(f"Verified {len(cot_tokens)} CoT delimiters present for TRL checkpoint")
                 from transformers import AutoConfig
                 orig_config = AutoConfig.from_pretrained(model_name)
-                orig_vocab_size = orig_config.vocab_size
+                orig_vocab_size = getattr(orig_config, "vocab_size", None)
+                if orig_vocab_size is None:
+                    orig_vocab_size = len(tokenizer) - len(cot_tokens)
                 if len(tokenizer) != orig_vocab_size and len(tokenizer) - orig_vocab_size != len(cot_tokens):
                     logger.warning(
                         f"Tokenizer/model vocab mismatch for TRL checkpoint: "
