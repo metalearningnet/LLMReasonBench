@@ -1,28 +1,27 @@
-"""Test-time learning evaluation (EvoLib-style evolving library).
-
-This module ports the core idea of *EvoLib* (``microsoft/EvoLib`` — "Test-Time
-Learning with an Evolving Library") into LLMReasonBench so it can serve as a
-test-time baseline alongside MD's TTT memory.
-
-EvoLib lets a model accumulate, reuse, and evolve knowledge **across a sequence
-of problem instances without any parameter update or external supervision**. It
-does this with an *evolving library* of abstractions (skills + reflective
-insights) that is retrieved from before each problem and updated after each
-problem. The defining metric is therefore a **test-time learning curve**
-(per-problem / running accuracy over the sequence), not a single-shot pass@1.
-
-Fidelity upgrades (vs. a minimal port):
-  * ``embed_fn`` — semantic retrieval via embeddings (cosine similarity) instead
-    of lexical token-overlap; pass any ``text -> vector`` callable.
-  * ``make_llm_reflect`` — LLM-based abstraction: a second generation distills a
-    general skill/insight instead of a template.
-  * ``make_self_consistency_reward`` — self-supervised update signal via
-    majority-vote agreement across sampled solutions (no gold labels).
-
-This module is self-contained: it only needs a ``generate(prompt)`` callback and
-a dataset exposing ``.x``, ``.y``, and ``.is_correct``. It does not import torch /
-transformers, so it can be unit-tested without a GPU.
-"""
+# Test-time learning evaluation (EvoLib-style evolving library).
+#
+# This module ports the core idea of *EvoLib* (``microsoft/EvoLib`` — "Test-Time
+# Learning with an Evolving Library") into LLMReasonBench so it can serve as a
+# test-time baseline alongside MD's TTT memory.
+#
+# EvoLib lets a model accumulate, reuse, and evolve knowledge **across a sequence
+# of problem instances without any parameter update or external supervision**. It
+# does this with an *evolving library* of abstractions (skills + reflective
+# insights) that is retrieved from before each problem and updated after each
+# problem. The defining metric is therefore a **test-time learning curve**
+# (per-problem / running accuracy over the sequence), not a single-shot pass@1.
+#
+# Fidelity upgrades (vs. a minimal port):
+#   * ``embed_fn`` — semantic retrieval via embeddings (cosine similarity) instead
+#     of lexical token-overlap; pass any ``text -> vector`` callable.
+#   * ``make_llm_reflect`` — LLM-based abstraction: a second generation distills a
+#     general skill/insight instead of a template.
+#   * ``make_self_consistency_reward`` — self-supervised update signal via
+#     majority-vote agreement across sampled solutions (no gold labels).
+#
+# This module is self-contained: it only needs a ``generate(prompt)`` callback and
+# a dataset exposing ``.x``, ``.y``, and ``.is_correct``. It does not import torch /
+# transformers, so it can be unit-tested without a GPU.
 
 from __future__ import annotations
 
@@ -42,10 +41,6 @@ __all__ = [
     "cosine_similarity",
 ]
 
-
-# --------------------------------------------------------------------------- #
-# Similarity
-# --------------------------------------------------------------------------- #
 
 def token_overlap(a: str, b: str) -> float:
     """Cheap, embedding-free Jaccard similarity on whitespace tokens."""
@@ -67,10 +62,6 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
         return 0.0
     return dot / (na * nb)
 
-
-# --------------------------------------------------------------------------- #
-# Library
-# --------------------------------------------------------------------------- #
 
 @dataclass
 class LibraryEntry:
@@ -158,10 +149,6 @@ class EvolvingLibrary:
         return "\n".join(lines) + "\n\n"
 
 
-# --------------------------------------------------------------------------- #
-# Reflection (self-supervised abstraction)
-# --------------------------------------------------------------------------- #
-
 def default_reflect(problem: str, completion: str, correct: bool) -> str:
     """Default abstraction template (no second LLM call)."""
     status = "solved" if correct else "failed"
@@ -193,10 +180,6 @@ def make_llm_reflect(
     return reflect
 
 
-# --------------------------------------------------------------------------- #
-# Self-supervised reward
-# --------------------------------------------------------------------------- #
-
 def make_self_consistency_reward(
     generate: Callable[[str], str],
     n_samples: int = 3,
@@ -222,10 +205,6 @@ def make_self_consistency_reward(
 
     return reward_fn
 
-
-# --------------------------------------------------------------------------- #
-# Evaluation loop
-# --------------------------------------------------------------------------- #
 
 def evaluate_test_time(
     generate: Callable[[str], str],

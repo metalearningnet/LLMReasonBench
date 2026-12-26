@@ -64,7 +64,6 @@ def main() -> None:
 
     torch.manual_seed(args.seed)
 
-    # --- dataset ------------------------------------------------------------
     datasets_config = load_datasets_config()
     if args.dataset not in datasets_config:
         raise SystemExit(f"Unknown dataset '{args.dataset}'. Available: {sorted(datasets_config)}")
@@ -74,7 +73,6 @@ def main() -> None:
     dataset = data_class(args.dataset, args.split, config=data_config)
     logger.info(f"Loaded {args.dataset}/{args.split}: {len(dataset)} examples")
 
-    # --- model + tokenizer --------------------------------------------------
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -89,7 +87,6 @@ def main() -> None:
         new = out[0][inputs["input_ids"].shape[1]:]
         return tokenizer.decode(new, skip_special_tokens=True)
 
-    # --- fidelity upgrades ---------------------------------------------------
     embed_fn = None
     if args.embed:
         def embed_fn(text: str):
@@ -106,7 +103,6 @@ def main() -> None:
             generate, n_samples=args.self_consistency, extract_answer=dataset.extract_answer
         )
 
-    # --- run the test-time learning loop ------------------------------------
     library = EvolvingLibrary(
         max_entries=args.max_entries, retrieval_k=args.retrieval_k, embed_fn=embed_fn
     )
@@ -115,7 +111,6 @@ def main() -> None:
         reflect=reflect, reward_fn=reward_fn,
     )
 
-    # --- report -------------------------------------------------------------
     n = result["n"]
     half = n // 2 or 1
     first_half = sum(result["curve"][:half]) / half

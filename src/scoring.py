@@ -1,10 +1,8 @@
-"""Shared answer-cleaning pipeline used by both the CLI evaluator (eval.py)
-and the training-loop evaluator (training/lm.py), so their accuracy numbers
-are computed identically.
-"""
+# Shared answer-cleaning pipeline used by both the CLI evaluator (eval.py)
+# and the training-loop evaluator (training/lm.py), so their accuracy numbers
+# are computed identically.
 
 import re
-
 from config import COT_TOKEN_NAMES
 
 

@@ -1,18 +1,10 @@
-"""Unit tests for ARC-AGI-3 support (dataset.arc3).
-
-The arc-agi / scipy dependencies are stubbed out so the pure-logic parts
-(observation rendering, manifest filtering, action parsing, success
-detection, inert guard, official score) run in the CI environment.
-"""
-
 import sys
 import types
 import enum
 import importlib.util
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
+from types import SimpleNamespace
 
 
 class GameAction(enum.Enum):

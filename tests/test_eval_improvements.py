@@ -1,9 +1,6 @@
-"""Unit tests for the P0 evaluation fixes (eval.py)."""
-
-from types import SimpleNamespace
-
 import torch
 import pytest
+from types import SimpleNamespace
 
 eval_mod = pytest.importorskip("eval")
 

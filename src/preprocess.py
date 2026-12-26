@@ -932,7 +932,6 @@ class TrajectoryDataset(Dataset, ABC):
     def is_correct(self, prediction: str, ground_truth: str) -> bool:
         return prediction.strip() == ground_truth.strip()
 
-    # --- Interactive-evaluation contract (safe defaults; ALFWorld overrides) ---
     def get_completion_action_prefixes(self) -> List[str]:
         """Action prefixes that instantly complete the task (ALFWorld-only)."""
         return []

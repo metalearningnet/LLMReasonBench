@@ -1,18 +1,6 @@
-"""Integration-guard tests for the faithfulness bugs found during the audit.
-
-The pure unit tests use fake tokenizers/models, so the training / model-loading /
-PEFT-config layer was never exercised. These tests lock in the fixes for:
-
-* ``create_peft_config`` — ``modules_to_save`` must be empty for plain LoRA.
-* ``create_cot_tokens`` — the planning/prompt prefixes and the delimiter list.
-* ``clean_for_scoring`` — markdown-bold currency answers (``**$9.60**``).
-* ``CausalLM.from_pretrained`` — resize the padded embedding to the tokenizer vocab.
-"""
-
 import sys
-from pathlib import Path
-
 import pytest
+from pathlib import Path
 
 try:
     import torch
