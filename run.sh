@@ -110,11 +110,14 @@ Supported Datasets:
   gsm8k            GSM8K
   aime24           AIME24
   aime25           AIME25
+  aime23           AIME23
   aqua             AQUA-RAT
   mmlupro          MMLU-Pro
   truthfulqa       TruthfulQA
   strategyqa       StrategyQA
   metamathqa       MetaMathQA
+  amc23            AMC23
+  math500          MATH500
   commonsenseqa    CommonsenseQA
   alfworld         ALFWorld (multi‑turn interactive)
   arc3             ARC-AGI-3 (multi‑turn interactive)

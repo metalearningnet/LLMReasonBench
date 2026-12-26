@@ -315,7 +315,7 @@ install_dev() {
     log_info "Installing development/test dependencies (CPU-only PyTorch)..."
     uv pip install "torch==$TORCH_VERSION" --index-url "https://download.pytorch.org/whl/cpu" \
         || log_error "Failed to install CPU-only PyTorch"
-    uv pip install pytest pytest-cov ruff PyYAML tqdm openai transformers \
+    uv pip install pytest pytest-cov ruff PyYAML tqdm openai transformers peft datasets \
         || log_error "Failed to install development/test dependencies"
     log_info "Development/test dependencies installed."
 }
