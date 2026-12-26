@@ -14,6 +14,11 @@ from pathlib import Path
 
 import pytest
 
+try:
+    import torch
+except ImportError:  # pragma: no cover - torch is required only for the smoke test
+    torch = None
+
 ROOT = Path(__file__).resolve().parent.parent
 for d in (ROOT / "src", ROOT / "conf"):
     if str(d) not in sys.path:
@@ -153,3 +158,44 @@ def test_from_pretrained_resizes_embedding_to_tokenizer_vocab(monkeypatch):
         pretrained_model_name_or_path="Qwen/Qwen3.5-0.8B",
     )
     assert 7 in model.resized, "embedding should be resized down to the tokenizer vocab"
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires GPU")
+def test_cog_training_smoke_aligned_tokens_and_loRA_only_trainable():
+    """End-to-end smoke: the planning tokens are added at the tokenizer's real IDs,
+    the embedding is resized to match, and only LoRA + tokens are trainable."""
+    import torch
+    from transformers import AutoTokenizer
+
+    from model_loader import CausalLM
+    from peft_model import PeftModelForCausalLMWrapper
+    from train import ModelArguments, create_cot_tokens, create_peft_config, enable_cog_tuning
+
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-0.8B")
+    orig_vocab = len(tok)
+
+    config = {"common": {"parameter_efficient_mode": "lora-cog-plan"}}
+    ids = create_cot_tokens(config, tok)
+    assert len(ids) == 4
+    # the planning tokens must sit at the tokenizer's real end
+    assert tok.convert_tokens_to_ids("<plan_0>") == orig_vocab
+
+    model = CausalLM.from_pretrained(
+        n_tokens=4,
+        tokenizer_vocab_size=orig_vocab,
+        parameter_efficient_mode="lora-cog-plan",
+        pretrained_model_name_or_path="Qwen/Qwen3.5-0.8B",
+        dtype=torch.bfloat16,
+    )
+    # after the resize, the new tokens start at the tokenizer's real vocab
+    assert model.get_input_embeddings().num_original_tokens == orig_vocab
+
+    args = ModelArguments(parameter_efficient_mode="lora-cog-plan", model="Qwen/Qwen3.5-0.8B")
+    cfg = create_peft_config(args, "Qwen/Qwen3.5-0.8B")
+    wrapped = PeftModelForCausalLMWrapper(model, cfg, add_tokens=True)
+    enable_cog_tuning(wrapped)
+
+    trainable = sum(p.numel() for p in wrapped.parameters() if p.requires_grad)
+    assert trainable < 10_000_000, (
+        f"expected LoRA + new tokens only, got {trainable:,} trainable params"
+    )
