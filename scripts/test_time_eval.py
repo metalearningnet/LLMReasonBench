@@ -37,7 +37,6 @@ from test_time import (  # noqa: E402
     make_llm_reflect,
     make_self_consistency_reward,
 )
-from scoring import clean_for_scoring  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -107,20 +106,13 @@ def main() -> None:
             generate, n_samples=args.self_consistency, extract_answer=dataset.extract_answer
         )
 
-    # Unify scoring with the main eval path: pre-clean with the same extractor
-    # eval.py uses (scoring.clean_for_scoring), then fall back to dataset.is_correct.
-    dataset_type = dataset.get_answer_type()
-    def is_correct(completion: str, gold: str) -> bool:
-        cleaned = clean_for_scoring(completion, dataset_type)
-        return dataset.is_correct(cleaned, gold)
-
     # --- run the test-time learning loop ------------------------------------
     library = EvolvingLibrary(
         max_entries=args.max_entries, retrieval_k=args.retrieval_k, embed_fn=embed_fn
     )
     result = evaluate_test_time(
         generate, dataset, library=library, max_problems=args.num_problems,
-        reflect=reflect, reward_fn=reward_fn, is_correct=is_correct,
+        reflect=reflect, reward_fn=reward_fn,
     )
 
     # --- report -------------------------------------------------------------

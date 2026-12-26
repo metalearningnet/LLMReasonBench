@@ -234,7 +234,6 @@ def evaluate_test_time(
     max_problems: Optional[int] = None,
     reflect: Optional[Callable[[str, str, bool], str]] = None,
     reward_fn: Optional[Callable[[str, str], float]] = None,
-    is_correct: Optional[Callable[[str, str], bool]] = None,
 ) -> Dict[str, Any]:
     """Run a test-time learning evaluation over ``dataset`` **in order**.
 
@@ -249,9 +248,6 @@ def evaluate_test_time(
             :func:`default_reflect`.
         reward_fn: ``(problem, completion) -> float`` self-supervised update
             signal; defaults to gold correctness (1.0 / 0.0).
-        is_correct: ``(completion, gold) -> bool`` scorer; defaults to
-            ``dataset.is_correct``. Pass a wrapper that pre-cleans the completion
-            (e.g. via ``scoring.clean_for_scoring``) to match the main eval path.
 
     Returns:
         dict with ``n``, ``correct``, ``accuracy``, ``curve`` (per-problem
@@ -260,7 +256,6 @@ def evaluate_test_time(
     """
     library = library if library is not None else EvolvingLibrary()
     reflect = reflect or default_reflect
-    scorer = is_correct or dataset.is_correct
 
     n = min(len(dataset.x), max_problems if max_problems is not None else len(dataset.x))
     curve: List[bool] = []
@@ -273,7 +268,7 @@ def evaluate_test_time(
 
         prompt = library.context(problem) + problem
         completion = generate(prompt)
-        ok = bool(scorer(completion, gold))
+        ok = bool(dataset.is_correct(completion, gold))
 
         running_correct += int(ok)
         curve.append(ok)
