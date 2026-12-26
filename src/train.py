@@ -301,7 +301,8 @@ def load_model(
     model_args: ModelArguments,
     training_args: TrainingArguments,
     num_new_tokens: int,
-    tokenizer: transformers.PreTrainedTokenizer
+    tokenizer: transformers.PreTrainedTokenizer,
+    orig_vocab_size: Optional[int] = None
 ) -> torch.nn.Module:
     model_path = model_args.model
     
@@ -311,7 +312,8 @@ def load_model(
         "n_tokens": num_new_tokens,
         "parameter_efficient_mode": model_args.parameter_efficient_mode,
         "pretrained_model_name_or_path": model_path,
-        "cache_dir": training_args.cache_dir
+        "cache_dir": training_args.cache_dir,
+        "tokenizer_vocab_size": orig_vocab_size
     }
     
     logger.debug(f"Loading model with kwargs: {load_kwargs}")
@@ -652,7 +654,7 @@ def train():
         return
 
     try:
-        model = load_model(model_args, training_args, n_tokens_needed, tokenizer)
+        model = load_model(model_args, training_args, n_tokens_needed, tokenizer, orig_vocab_size)
         logger.info(f"Model loaded successfully: {model_args.model}")
     except Exception as e:
         logger.error(f"Failed to load model: {e}", exc_info=True)

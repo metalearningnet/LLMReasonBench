@@ -256,7 +256,8 @@ class ModelLoader:
         input_embedding_file: Optional[Path] = None,
         output_embedding_file: Optional[Path] = None,
         num_new_tokens: Optional[int] = None,
-        checkpoint_dir: Optional[Path] = None
+        checkpoint_dir: Optional[Path] = None,
+        orig_vocab_size: Optional[int] = None
     ) -> torch.nn.Module:
         logger.info(f"Loading model from: {model_name}")
         
@@ -299,7 +300,8 @@ class ModelLoader:
                 checkpoint_dir=checkpoint_dir,
                 input_embedding_file=input_embedding_file,
                 output_embedding_file=output_embedding_file,
-                num_new_tokens=num_new_tokens
+                num_new_tokens=num_new_tokens,
+                orig_vocab_size=orig_vocab_size
             )
         elif model_type == "base_model_with_lora":
             return ModelLoader._load_base_model_with_lora(
@@ -393,7 +395,8 @@ class ModelLoader:
         checkpoint_dir: Optional[Path] = None,
         input_embedding_file: Optional[Path] = None,
         output_embedding_file: Optional[Path] = None,
-        num_new_tokens: Optional[int] = None
+        num_new_tokens: Optional[int] = None,
+        orig_vocab_size: Optional[int] = None
     ) -> torch.nn.Module:
         logger.info("Loading custom PEFT model")
         
@@ -404,7 +407,8 @@ class ModelLoader:
                 "cache_dir": model_args.cache_dir,
                 "n_tokens": num_new_tokens or 0,
                 "input_embedding_file": str(input_embedding_file) if input_embedding_file else None,
-                "output_embedding_file": str(output_embedding_file) if output_embedding_file else None
+                "output_embedding_file": str(output_embedding_file) if output_embedding_file else None,
+                "tokenizer_vocab_size": orig_vocab_size
             }
             
             device_map = "auto" if torch.cuda.is_available() else None
@@ -2005,7 +2009,8 @@ def evaluate() -> float:
                 input_embedding_file=input_embedding_file,
                 output_embedding_file=output_embedding_file,
                 num_new_tokens=num_new_tokens,
-                checkpoint_dir=checkpoint_dir
+                checkpoint_dir=checkpoint_dir,
+                orig_vocab_size=orig_vocab_size
             )
 
         if model is not None:

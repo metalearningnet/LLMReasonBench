@@ -366,6 +366,7 @@ class CausalLM(AutoModelForCausalLM):
         sparse: bool = False,
         parameter_efficient_mode: str = 'none',
         initialize_tokens: Optional[torch.Tensor] = None,
+        tokenizer_vocab_size: Optional[int] = None,
         **kwargs
     ) -> 'CausalLM':
         if parameter_efficient_mode not in ["none", "lora", "lora-cog-frozen", "lora-cog-tuned", "lora-cog-plan", "cog-prompt-tuning"]:
@@ -390,6 +391,17 @@ class CausalLM(AutoModelForCausalLM):
         model.parameter_efficient_mode = parameter_efficient_mode
         
         if n_tokens > 0:
+            # Align the embedding with the tokenizer's real vocab. Some models pad
+            # their embedding (e.g. Qwen3.5-0.8B: 248077 tokenizer tokens but 248320
+            # embedding rows); without this, new tokens would land at different IDs
+            # on the tokenizer vs the model and the new-token embeddings would never
+            # be addressed.
+            if tokenizer_vocab_size is not None and tokenizer_vocab_size < model.get_input_embeddings().weight.size(0):
+                logger.info(
+                    f"Resizing embedding from {model.get_input_embeddings().weight.size(0)} "
+                    f"to tokenizer vocab {tokenizer_vocab_size}"
+                )
+                model.resize_token_embeddings(tokenizer_vocab_size)
             orig_vocab_size = model.get_input_embeddings().weight.size(0)
             logger.info(f"Original vocab size: {orig_vocab_size}, adding {n_tokens} new tokens")
             
