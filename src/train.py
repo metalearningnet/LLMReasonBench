@@ -123,15 +123,24 @@ def enable_cog_tuning(model: torch.nn.Module):
     input_emb = model.get_input_embeddings()
     output_emb = model.get_output_embeddings()
     
+    # Freeze the BASE embedding/linear (original tokens); train only the new-token
+    # projection so the baseline stays "LoRA + new tokens" rather than full
+    # embedding fine-tuning.
+    if hasattr(input_emb, 'original_embedding'):
+        input_emb.original_embedding.weight.requires_grad = False
+        logger.info("Froze base input embedding")
     if hasattr(input_emb, 'new_embedding') and input_emb.new_embedding is not None:
         input_emb.new_embedding.weight.requires_grad = True
-        logger.info("Enabled prompt tuning on input embeddings")
+        logger.info("Enabled tuning on new-token input embeddings")
     else:
         logger.warning("Input embeddings lack 'new_embedding' – prompt tuning will not affect new tokens (none exist).")
     
+    if hasattr(output_emb, 'original_linear'):
+        output_emb.original_linear.weight.requires_grad = False
+        logger.info("Froze base output linear")
     if hasattr(output_emb, 'new_linear') and output_emb.new_linear is not None:
         output_emb.new_linear.weight.requires_grad = True
-        logger.info("Enabled prompt tuning on output embeddings")
+        logger.info("Enabled tuning on new-token output linear")
     else:
         logger.warning("Output embeddings lack 'new_linear' – prompt tuning will not affect new tokens (none exist).")
 
@@ -187,12 +196,19 @@ def create_cot_tokens(
 
     if 'cog-plan' in mode:
         tokens = PLANNING_TOKEN_LIST
-        import config as config_module
-        config_module.planning_prefix = "".join(tokens)
         logger.info(f"Defining planning tokens: {tokens}")
+    elif 'prompt-tuning' in mode:
+        # MEM&REA prompt-tuning: the cognitive tokens act as a learnable input
+        # prompt (prepended to the prompt), not as in-generation delimiters.
+        tokens = [f"<{name}>" for name in COT_TOKEN_NAMES]
+        logger.info(f"Defining prompt-tuning tokens: {tokens}")
     else:
         tokens = COT_TOKEN_LIST
         logger.info(f"Defining CoT tokens: {tokens}")
+
+    if 'cog-plan' in mode or 'prompt-tuning' in mode:
+        import config as config_module
+        config_module.planning_prefix = "".join(tokens)
 
     before_size = len(tokenizer)
     logger.info(f"Tokenizer vocabulary before adding tokens: {before_size}")
