@@ -255,7 +255,15 @@ def create_peft_config(model_args: ModelArguments, model_name: str) -> Optional[
         )
     logger.info(f"LoRA configuration: r={model_args.lora_r}, alpha={model_args.lora_alpha}, dropout={model_args.lora_dropout}")
     
-    modules_to_save = ["embed_tokens", "lm_head", "wte", "wpe"]
+    if 'cog' in model_args.parameter_efficient_mode or 'prompt-tuning' in model_args.parameter_efficient_mode:
+        # Cognitive-token modes need the (new) token embeddings trainable; the
+        # new tokens live in the wrapper's new_embedding/new_linear and are
+        # switched on by enable_cog_tuning(), so the base embed/lm_head are kept
+        # frozen here and only the new-token projection is saved.
+        modules_to_save = ["embed_tokens", "lm_head", "wte", "wpe"]
+    else:
+        # Pure LoRA: freeze the base embedding and LM head entirely.
+        modules_to_save = []
 
     return LoraConfig(
         r=model_args.lora_r,
