@@ -120,8 +120,12 @@ def log_trainable_parameters(model: torch.nn.Module):
     return trainable_params, all_param, trainable_percent
 
 def enable_cog_tuning(model: torch.nn.Module):
-    input_emb = model.get_input_embeddings()
-    output_emb = model.get_output_embeddings()
+    # The new-token projections live on the underlying HF model
+    # (model.base_model.model), not on the PEFT wrapper, whose get_input_embeddings()
+    # returns the plain base embedding.
+    base = model.base_model.model if hasattr(model, 'base_model') and hasattr(model.base_model, 'model') else model
+    input_emb = base.get_input_embeddings()
+    output_emb = base.get_output_embeddings()
     
     # Freeze the BASE embedding/linear (original tokens); train only the new-token
     # projection so the baseline stays "LoRA + new tokens" rather than full
@@ -272,13 +276,12 @@ def create_peft_config(model_args: ModelArguments, model_name: str) -> Optional[
     logger.info(f"LoRA configuration: r={model_args.lora_r}, alpha={model_args.lora_alpha}, dropout={model_args.lora_dropout}")
     
     if 'cog' in model_args.parameter_efficient_mode or 'prompt-tuning' in model_args.parameter_efficient_mode:
-        # Cognitive-token modes need the (new) token embeddings trainable; the
-        # new tokens live in the wrapper's new_embedding/new_linear and are
-        # switched on by enable_cog_tuning(), so the base embed/lm_head are kept
-        # frozen here and only the new-token projection is saved.
-        modules_to_save = ["embed_tokens", "lm_head", "wte", "wpe"]
+        # The new tokens live inside the InputEmbedding/OutputEmbedding wrappers and
+        # are persisted via modules_to_save (the wrapper's add_tokens save path is
+        # unreliable). This trains the full embed/lm_head (over-broad) but keeps the
+        # new-token projections saved.
+        modules_to_save = ["embed_tokens", "lm_head"]
     else:
-        # Pure LoRA: freeze the base embedding and LM head entirely.
         modules_to_save = []
 
     return LoraConfig(
@@ -543,6 +546,11 @@ def train():
     tokenizer.model_max_length = model_max_length
     logger.info(f"Tokenizer configured with max length: {model_max_length}")
 
+    # Propagate the CLI peft mode into config['common'] so create_cot_tokens
+    # (which reads config['common']) actually adds the cognitive tokens. Without
+    # this the tokens are never trained (n_tokens=0) and only get random init at eval.
+    if model_args.parameter_efficient_mode and model_args.parameter_efficient_mode != "none":
+        config.setdefault('common', {})['parameter_efficient_mode'] = model_args.parameter_efficient_mode
     cot_tokens = create_cot_tokens(config, tokenizer)
     if cot_tokens:
         logger.info(f"Added {len(cot_tokens)} CoT tokens")
