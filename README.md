@@ -32,6 +32,8 @@ Before training, you must generate structured CoT steps for your dataset. The ge
 > Whether the teacher LLM is invoked to produce CoT steps depends on the `parameter_efficient_mode` setting in `conf/settings.yaml`.  
 >  
 > - **With CoT reasoning** (teacher generates structured steps): set the mode to `lora-cog-frozen` or `lora-cog-tuned`.  
+> - **Planning prefix tokens** (`lora-cog-plan`): prepend `PLANNING_NUM_TOKENS` learnable `<plan_i>` tokens (PLANNING baseline); no teacher CoT is required.  
+> - **Prompt-tuning only** (`cog-prompt-tuning`): tune the new token embeddings without LoRA adapters (MEM&REA prompt-tuning baseline).  
 > - **Without CoT reasoning** (fast dataset preparation): set the mode to any other value, e.g., `none` or `lora`. The generator will simply format the questions and answers, saving a plain dataset suitable for standard fine‑tuning or evaluation.  
 >  
 > The generation command itself runs identically in both cases.
@@ -142,6 +144,22 @@ samples), run `./run.sh --compare --manifest /path/to/manifest.json`.
 > **Note:** an OpenAI-API evaluation backend (`--backend api`) is not implemented yet;
 > the API backend exists only for *generation* (`--generate --backend api`).
 
+### Test-Time Learning (EvoLib-style)
+
+`scripts/test_time_eval.py` evaluates a model over a **sequence** of problems while
+maintaining an evolving library of abstractions (the EvoLib idea). The metric is the
+test-time learning curve (running accuracy over the sequence), not single-shot pass@1.
+
+```bash
+.venv/bin/python scripts/test_time_eval.py \
+    --model Qwen/Qwen3.5-0.8B --dataset gsm8k --num-problems 100
+```
+
+Fidelity upgrades (see `src/test_time.py`):
+- `--embed` — semantic retrieval via the model's own embeddings (instead of lexical overlap).
+- `--llm-reflect` — distill a reusable skill via a second LLM call (instead of a template).
+- `--self-consistency N` — self-supervised reward via majority-vote agreement (no gold labels).
+
 ## 🗂️ Dataset Management
 
 ### Supported Datasets
@@ -153,11 +171,14 @@ The following datasets are pre‑configured and ready for immediate use:
 | **GSM8K** | `gsm8k` | Numeric | Static | `openai/gsm8k` |
 | **AIME24** | `aime24` | Numeric | Static | `HuggingFaceH4/aime_2024` |
 | **AIME25** | `aime25` | Numeric | Static | `math-ai/aime25` |
+| **AIME23** | `aime23` | Numeric | Static | `MathArena/aime_2023_I` |
 | **AQUA-RAT** | `aqua` | Multiple Choice | Static | `deepmind/aqua_rat` |
 | **MMLU-Pro** | `mmlupro` | Multiple Choice | Static | `TIGER-Lab/MMLU-Pro` |
 | **TruthfulQA** | `truthfulqa` | Multiple Choice | Static | `truthfulqa/truthful_qa` |
 | **StrategyQA** | `strategyqa` | Boolean | Static | `ChilleD/StrategyQA` |
 | **MetaMathQA** | `metamathqa` | Numeric | Static | `meta-math/MetaMathQA` |
+| **AMC23** | `amc23` | Numeric | Static | `math-ai/amc23` |
+| **MATH500** | `math500` | Numeric | Static | `HuggingFaceH4/MATH-500` |
 | **CommonsenseQA** | `commonsenseqa` | Multiple Choice | Static | `tau/commonsense_qa` |
 | **ALFWorld** | `alfworld` | Action Sequence | Interactive | ALFWorld TextWorld |
 | **ARC-AGI-3** | `arc3` | Action Sequence | Interactive | ARC Prize / `arc-agi` package |
@@ -369,6 +390,8 @@ For interactive datasets, you must set `interactive: true` and provide environme
 `conf/tokens.py` defines the CoT tokens and their expected behavior. The following configuration is used throughout LLMReasonBench:
 
 ```python
+# 'memory' / 'reason' delimiters implement the MEM&REA baseline
+# (Jin et al., "Disentangling Memory and Reasoning", ACL 2025).
 COT_TOKENS = {
     'memory': {
         'description': 'Extract and state ONLY the given facts, numbers, or formulas from the problem statement.',
@@ -380,6 +403,9 @@ COT_TOKENS = {
 }
 
 END_MARK = True # True: <token> content </token> | False: <token>: content
+
+# 'lora-cog-plan' mode: number of learnable planning tokens prepended to the input.
+PLANNING_NUM_TOKENS = 4
 ```
 
 - The **`prerequisite`** flag indicates that steps of that token type are generated **before** the main reasoning and then used as context (like memory) for the remaining steps.
