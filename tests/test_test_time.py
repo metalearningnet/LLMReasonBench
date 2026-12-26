@@ -1,5 +1,3 @@
-"""Unit tests for the EvoLib-style test-time learning evaluation (test_time.py)."""
-
 import pytest
 
 test_time = pytest.importorskip("test_time")
@@ -70,7 +68,7 @@ def test_evaluate_test_time_curve():
 
     def generate(prompt):
         # toy model: answer correctly only when the library has seeded the answer
-        return f"The answer is 4" if "4" in prompt else "The answer is 8"
+        return "The answer is 4" if "4" in prompt else "The answer is 8"
 
     lib = EvolvingLibrary(max_entries=8, retrieval_k=2)
     result = evaluate_test_time(generate, ds, library=lib)
