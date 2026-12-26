@@ -222,6 +222,9 @@ class _FakeEvalTokenizer:
 
 
 class _FakeEvalDataset:
+    def extract_answer(self, text):
+        return text
+
     def is_correct(self, text, y):
         return True
 

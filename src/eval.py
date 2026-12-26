@@ -863,10 +863,10 @@ class BatchEvaluator:
         generated_texts: List[str],
         dataset: Any
     ) -> List[str]:
-        """Shared cleaning pipeline (see scoring.py; also used by training eval)."""
-        import scoring
-        dataset_type = dataset.__class__.__name__ if hasattr(dataset, '__class__') else 'unknown'
-        return [scoring.clean_for_scoring(text, dataset_type) for text in generated_texts]
+        """Extract the answer with the dataset's own extractor
+        (EnhancedNumericExtractor etc.), which is more accurate than
+        scoring.clean_for_scoring for markdown/math outputs."""
+        return [dataset.extract_answer(text) for text in generated_texts]
 
     @staticmethod
     def _encode_inputs_no_device(
