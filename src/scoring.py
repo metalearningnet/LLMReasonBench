@@ -185,6 +185,15 @@ def dataset_specific_cleaning(text: str, dataset_type: str) -> str:
 
 
 def extract_via_structured_patterns(text: str) -> str:
+    # Markdown-bold final answer first: **$9.60** / **140** / **1,450**.
+    # The last bold number is usually the final answer (intermediate values
+    # also use bold, but the final one comes last).
+    bold_nums = re.findall(r'\*\*\s*\$?([\d\.,]+)\s*\*\*', text)
+    if bold_nums:
+        answer = bold_nums[-1].strip()
+        answer = re.sub(r'[\.\,\;\:\!\?]*$', '', answer)
+        return answer
+
     patterns = [
         (r'Answer:\s*([^\n\.]+)', 1),
         (r'The answer is:\s*([^\n\.]+)', 1),
@@ -306,6 +315,16 @@ def clean_for_scoring(text: str, dataset_type: str) -> str:
     if not text or not text.strip():
         return ""
     text = text.strip()
+
+    # Bold-number final answer first: **$140** / **140** / **1,450**. Extract it
+    # before math cleaning, which can mangle currency dollar signs ($...$) and
+    # truncate the answer (the last bold number is the final answer).
+    bold_nums = re.findall(r'\*\*\s*\$?([\d\.,]+)\s*\*\*', text)
+    if bold_nums:
+        answer = bold_nums[-1].strip()
+        answer = re.sub(r'[\.\,\;\:\!\?]*$', '', answer)
+        return answer
+
     text = general_cleaning(text)
     text = dataset_specific_cleaning(text, dataset_type)
     text = extract_likely_answer(text, dataset_type)
