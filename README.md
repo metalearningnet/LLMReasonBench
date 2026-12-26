@@ -316,8 +316,10 @@ common:
   model: "Qwen/Qwen3.5-4B"
   # Choose a mode:
   #   lora-cog-frozen / lora-cog-tuned  → teacher LLM generates CoT steps
+  #   lora-cog-plan                     → learnable <plan_i> prefix tokens (PLANNING)
+  #   cog-prompt-tuning                 → tune the new-token embeddings (MEM&REA prompt-tuning)
   #   none / lora                       → plain dataset, no teacher LLM
-  parameter_efficient_mode: "lora-cog-tuned"
+  parameter_efficient_mode: "lora"
   lora_config:
     r: 16
     alpha: 16
@@ -444,6 +446,12 @@ Then run the test suite, lint, and coverage report:
 .venv/bin/python -m pytest -q --cov=src --cov=conf --cov-report=term-missing   # with coverage
 .venv/bin/ruff check src conf tests                        # lint (pyflakes + syntax)
 ```
+
+The test suite also includes **integration guards** (`tests/test_integration_guards.py`) that
+lock in the token/PEFT-config invariants (e.g. `modules_to_save` scoping, planning/prompt
+token prefixes, markdown-bold answer extraction, and the tokenizer↔model vocab alignment), plus
+a **GPU smoke test** that verifies a `lora-cog-plan` model adds the tokens at the right IDs and
+keeps only LoRA + tokens trainable (skipped automatically without CUDA).
 
 The CI workflow (`.github/workflows/ci.yml`) runs the same checks — unit tests with a
 coverage floor, `ruff`, shell syntax, and a compile check — on every push and pull
