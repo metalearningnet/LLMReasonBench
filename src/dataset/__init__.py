@@ -44,5 +44,6 @@ DATASET_MAP = {
     'strategyqa': StrategyQA,
     'truthfulqa': TruthfulQA,
     'metamathqa': MetaMathQA,
+    'metamathqa-cot': MetaMathQA,
     'commonsenseqa': CommonsenseQA
 }

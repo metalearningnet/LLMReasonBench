@@ -47,6 +47,17 @@ metamathqa:
     answer: "response"
   clean_latex: true
 
+metamathqa-cot:
+  source: "metalearningnet/qwen3.5-metamathqa-cot"
+  split_mapping:
+    train: "train"
+    test: "train"
+  answer_type: "numeric"
+  field_mapping:
+    question: "question"
+    answer: "answer"
+  clean_latex: true
+
 aqua:
     source: "deepmind/aqua_rat"
     split_mapping:

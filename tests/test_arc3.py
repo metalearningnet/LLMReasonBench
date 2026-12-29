@@ -194,7 +194,9 @@ def test_parse_action_valid_and_missing():
     assert g.parse_action_from_response("Act: 9", ["1", "2"]) is None
 
 
-def test_string_to_action_mapping():
+def test_string_to_action_mapping(monkeypatch):
+    import dataset.arc3 as arc3_mod
+    monkeypatch.setattr(arc3_mod, "GameAction", GameAction)
     g = make_temp_generator()
     env = make_bare_env()
     assert g._string_to_action(env, "1") is GameAction.ACTION1
@@ -249,7 +251,9 @@ def test_official_score_on_level_completion():
     assert info["actions_taken"] == 0  # reset after level completion
 
 
-def test_registry_task_config():
+def test_registry_task_config(monkeypatch):
+    import dataset.arc3 as arc3_mod
+    monkeypatch.setattr(arc3_mod.arc_agi, "Arcade", ArcadeStub)
     ArcadeStub.environments = [
         SimpleNamespace(game_id="ls20-abc123", title="LS20",
                         tags=["keyboard_click"], baseline_actions=[1, 2, 3]),
