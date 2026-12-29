@@ -2,7 +2,7 @@ common:
   model: "Qwen/Qwen3.5-4B"                          # Base causal language model
   parameter_efficient_mode: "lora"                  # PEFT strategy: 'lora' | 'lora-cog-frozen' | 'lora-cog-tuned' | 'lora-cog-plan' (PLANNING prefix tokens) | 'cog-prompt-tuning' (MEM&REA prompt-tuning)
 
-  dataset: "truthfulqa"                             # Default dataset
+  dataset: "metamathqa"                            # Default dataset
   hf_hub_token: ""                                  # Hugging Face token
   batch_size: 2                                     # Batch size for training or evaluation
   load_in_8bit: false                               # Load model in 8-bit quantization
