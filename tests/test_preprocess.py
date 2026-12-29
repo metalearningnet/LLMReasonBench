@@ -157,3 +157,36 @@ def test_json_dataset_load_data_invalid_json_raises(tmp_path):
     ds.json_path_pattern = str(tmp_path / "bad_{split}.json")
     with pytest.raises(json.JSONDecodeError):
         ds.load_data("train")
+
+
+def _make_parse_obj(dataset_config):
+    obj = _MinimalData.__new__(_MinimalData)
+    obj.dataset_config = dataset_config
+    obj._normalizer = NumericAnswerNormalizer()
+    obj._instruction = "Solve."
+    obj._answer_type = "numeric"
+    return obj
+
+
+def test_parse_q_a_field_mapping_query_response():
+    obj = _make_parse_obj({
+        "field_mapping": {"question": "query", "answer": "response"},
+        "answer_type": "numeric",
+    })
+    inst, q, cot_steps, ans = obj.parse_q_a({"query": "1 + 1 = ?", "response": "2"})
+    assert q == "1 + 1 = ?"
+    assert ans == "2"
+
+
+def test_parse_q_a_default_question_answer_keys():
+    obj = _make_parse_obj({"field_mapping": {}, "answer_type": "numeric"})
+    inst, q, cot_steps, ans = obj.parse_q_a({"question": "1 + 1 = ?", "answer": "2"})
+    assert q == "1 + 1 = ?"
+    assert ans == "2"
+
+
+def test_parse_q_a_none_dataset_config_falls_back_to_defaults():
+    obj = _make_parse_obj(None)
+    inst, q, cot_steps, ans = obj.parse_q_a({"question": "1 + 1 = ?", "answer": "2"})
+    assert q == "1 + 1 = ?"
+    assert ans == "2"

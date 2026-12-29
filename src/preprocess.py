@@ -528,8 +528,9 @@ class BaseData(Dataset, ABC):
             return set(str(v).lower() for v in self.dataset_config['valid_answers'])
     
     def parse_q_a(self, example: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[List[str]], Optional[str]]:
-        question = example.get("question", "").strip()
-        raw_answer = example.get("answer", "")
+        fm = (self.dataset_config or {}).get('field_mapping', {})
+        question = example.get(fm.get('question', 'question'), "").strip()
+        raw_answer = example.get(fm.get('answer', 'answer'), "")
         
         if not question:
             logger.warning(f"Skipping example: missing question. Example keys: {list(example.keys())}")
